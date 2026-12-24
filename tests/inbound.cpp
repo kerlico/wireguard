@@ -8,8 +8,8 @@
 //   6. Unauthorized peer rejection & dynamic `remove_user` revocation.
 //   7. IPv6 UDP carrier + inner IPv6 TCP relay.
 
-#include "../wg.hpp"
-#include "../ip_stack.hpp"
+#include "wg.hpp"
+#include "ip_stack.hpp"
 
 #include <openssl/rand.h>
 

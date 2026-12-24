@@ -1,8 +1,8 @@
 // WireGuard Noise core tests: BLAKE2s RFC 7693 vectors, HMAC, KDF, the
 // AEAD, key parsing, TAI64N, and message marshal/unmarshal roundtrips.
 
-#include "../wg.hpp"
-#include "../ip_stack.hpp"
+#include "wg.hpp"
+#include "ip_stack.hpp"
 
 #include <atomic>
 #undef NDEBUG

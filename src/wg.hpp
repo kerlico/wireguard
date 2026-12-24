@@ -17,9 +17,9 @@
 ///   Transport: ChaCha20-Poly1305 with an 8-byte little-endian counter
 ///   extended to the 12-byte nonce.
 
-#include "../../core/domain.hpp"
-#include "../../dns/dns.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
 
 #include <array>
 #include <atomic>
