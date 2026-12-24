@@ -336,7 +336,7 @@ private:
         return true;
     }
 
-    void apply_reserved_out(std::vector<uint8_t>& wire) const {
+    void apply_reserved_out(std::span<uint8_t> wire) const {
         if (has_reserved_ && wire.size() >= 4) {
             wire[1] = config_.reserved[0];
             wire[2] = config_.reserved[1];
@@ -509,9 +509,6 @@ private:
     }
 
     void io_loop() {
-        std::vector<uint8_t> rx_plain_buf;
-        rx_plain_buf.reserve(std::max<size_t>(2048, static_cast<size_t>(config_.mtu) + 64));
-
 #ifdef __linux__
         constexpr unsigned int kBatchSize = 16;
         const size_t slot_size = std::max<size_t>(
@@ -564,7 +561,7 @@ private:
                         if (len > 0 && !(msgs[idx].msg_hdr.msg_flags & MSG_TRUNC)) {
                             uint8_t* pkt = batch_buf.data() + idx * slot_size;
                             clear_reserved_in(pkt, len);
-                            handle_incoming_packet(pkt, len, rx_plain_buf);
+                            handle_incoming_packet(pkt, len);
                         }
                         msgs[idx].msg_hdr.msg_flags = 0;
                     }
@@ -577,7 +574,7 @@ private:
                     if (n <= 0) break;
                     size_t len = static_cast<size_t>(n);
                     clear_reserved_in(buffer.data(), len);
-                    handle_incoming_packet(buffer.data(), len, rx_plain_buf);
+                    handle_incoming_packet(buffer.data(), len);
                 }
 #endif
             }
@@ -594,8 +591,7 @@ private:
         }
     }
 
-    void handle_incoming_packet(const uint8_t* data, size_t len,
-                                std::vector<uint8_t>& rx_plain_buf) {
+    void handle_incoming_packet(uint8_t* data, size_t len) {
         if (len < 4) return;
         const uint8_t type = data[0];
         const auto now = std::chrono::steady_clock::now();
@@ -701,6 +697,7 @@ private:
         if (type == 4 && len >= wg::kMinTransportSize) {
             uint32_t receiver_idx = uint32_t(data[4]) | (uint32_t(data[5]) << 8) |
                                     (uint32_t(data[6]) << 16) | (uint32_t(data[7]) << 24);
+            std::span<const uint8_t> rx_plain_buf;
             bool promoted = false;
             {
                 std::lock_guard<std::mutex> slock(session_mutex_);
@@ -749,27 +746,27 @@ private:
 
     void send_ip_packet(const std::vector<uint8_t>& ip_pkt) {
         if (stopping_.load(std::memory_order_relaxed) || udp_fd_ < 0) return;
-        static thread_local std::vector<uint8_t> tx_wire_buf;
-        if (tx_wire_buf.capacity() < 2048) {
-            tx_wire_buf.reserve(2048);
+        static thread_local std::vector<uint8_t> storage;
+        if (storage.capacity() < 2048) {
+            storage.reserve(2048);
         }
         const auto now = std::chrono::steady_clock::now();
-        bool ok = false;
+        std::span<uint8_t> wire;
         {
             std::lock_guard<std::mutex> slock(session_mutex_);
             if (!active_session_.has_value() || !active_session_->is_valid(now)) return;
-            ok = wg::seal_transport_packet_into(active_session_->peer_index,
+            wire = wg::seal_transport_packet_view(active_session_->peer_index,
                                                 active_session_->keys,
                                                 ip_pkt.data(), ip_pkt.size(),
-                                                config_.mtu, tx_wire_buf);
-            if (ok) {
+                                                config_.mtu, storage);
+            if (!wire.empty()) {
                 need_passive_keepalive_ = false;
                 last_tx_at_ = now;
             }
         }
-        if (ok && udp_fd_ >= 0) {
-            apply_reserved_out(tx_wire_buf);
-            (void)::send(udp_fd_, tx_wire_buf.data(), tx_wire_buf.size(), 0);
+        if (!wire.empty() && udp_fd_ >= 0) {
+            apply_reserved_out(wire);
+            (void)::send(udp_fd_, wire.data(), wire.size(), 0);
         }
     }
 

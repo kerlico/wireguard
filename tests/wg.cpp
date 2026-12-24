@@ -4,6 +4,7 @@
 #include "wg.hpp"
 #include "ip_stack.hpp"
 
+#include <algorithm>
 #include <atomic>
 #undef NDEBUG
 #include <cassert>
@@ -19,7 +20,61 @@ bool equal32(const std::array<uint8_t, 32>& a, const uint8_t* b) {
     return std::memcmp(a.data(), b, 32) == 0;
 }
 
+static void check_transport_views() {
+    TransportKeys tx, rx;
+    tx.send_key.fill(0xa5);
+    rx.recv_key = tx.send_key;
+    ReplayWindow replay;
+    std::vector<uint8_t> input(1380, 0x73), storage;
+    std::span<const uint8_t> plain;
+    constexpr uint32_t receiver = 0x12345678;
+    for (size_t n : {1380, 0, 40, 1379, 1280, 1380}) {
+        const auto counter = tx.send_counter;
+        auto packet = seal_transport_packet_view(receiver, tx, input.data(), n, 1380, storage);
+        const auto padded = std::min<size_t>((n + 15) & ~size_t{15}, 1380);
+        assert(packet.size() == kMinTransportSize + padded);
+        assert(storage.size() == kMinTransportSize + 1380);
+        assert(packet.data() == storage.data());
+        assert(packet[0] == 4 && packet[4] == 0x78 && packet[7] == 0x12);
+        std::vector<uint8_t> expected(input.begin(), input.begin() + n), reference;
+        expected.resize(padded);
+        assert(aead_seal_counter(tx.send_key, counter, expected.data(), expected.size(),
+                                 nullptr, 0, reference));
+        assert(std::equal(reference.begin(), reference.end(), packet.begin() + kTransportHeaderSize,
+                          packet.end()));
+
+        std::vector<uint8_t> damaged(packet.begin(), packet.end());
+        damaged.back() ^= 1;
+        assert(!open_transport_packet(receiver, rx, replay, damaged.data(), damaged.size(), plain));
+        assert(plain.empty() && replay.will_accept(counter));
+        assert(!open_transport_packet(receiver + 1, rx, replay, packet.data(), packet.size(), plain));
+        for (size_t truncated = 0; truncated < kMinTransportSize; ++truncated) {
+            assert(!open_transport_packet(receiver, rx, replay, packet.data(), truncated, plain));
+        }
+        assert(open_transport_packet(receiver, rx, replay, packet.data(), packet.size(), plain));
+        assert(plain.data() == packet.data() + kTransportHeaderSize);
+        assert(std::equal(expected.begin(), expected.end(), plain.begin(), plain.end()));
+        assert(!replay.will_accept(counter));
+        if (!rx.aead) assert(rx.init_aead());  // Both uncached and resident receive contexts.
+    }
+    const auto counter = tx.send_counter;
+    assert(seal_transport_packet_view(receiver, tx, nullptr, 40, 1380, storage).empty());
+    assert(seal_transport_packet_view(receiver, tx, input.data(), 1380, 1379, storage).empty());
+    assert(tx.send_counter == counter);
+    // Advance the replay window, then deliver the oldest admissible packet out of order.
+    auto oldest = seal_transport_packet(receiver, tx, input.data(), 40, 1380);
+    tx.send_counter = counter + ReplayWindow::kWindowSize;
+    auto newest = seal_transport_packet(receiver, tx, input.data(), 40, 1380);
+    assert(oldest && newest);
+    assert(open_transport_packet(receiver, rx, replay, newest->data(), newest->size(), plain));
+    assert(open_transport_packet(receiver, rx, replay, oldest->data(), oldest->size(), plain));
+    assert(!replay.will_accept(counter - 1) && !replay.will_accept(counter));
+    tx.send_counter = ReplayWindow::kRejectAfterMessages;
+    assert(seal_transport_packet_view(receiver, tx, nullptr, 0, 1380, storage).empty());
+}
+
 int main() {
+    check_transport_views();
     // BLAKE2s-256 of the empty input (RFC 7693 appendix test vector).
     auto empty_hash = blake2s(nullptr, 0);
     const uint8_t expected_empty[32] = {
@@ -208,7 +263,8 @@ int main() {
     auto t4 = seal_transport_packet(init_sess->peer_index, init_sess->keys,
                                     sample_ip.data(), sample_ip.size(), 1420);
     assert(t4.has_value() && (*t4)[0] == 4);
-    std::vector<uint8_t> dec_ip;
+    auto duplicate = *t4;
+    std::span<const uint8_t> dec_ip;
     assert(open_transport_packet(accepted->session.local_index,
                                  accepted->session.keys, resp_replay,
                                  t4->data(), t4->size(), dec_ip));
@@ -217,7 +273,7 @@ int main() {
     // Exact replay rejected!
     assert(!open_transport_packet(accepted->session.local_index,
                                   accepted->session.keys, resp_replay,
-                                  t4->data(), t4->size(), dec_ip));
+                                  duplicate.data(), duplicate.size(), dec_ip));
 
     // Verify in-place seal_transport_packet_into + cached EVP_AEAD_CTX + buffer reuse.
     assert(init_sess->keys.aead != nullptr);
@@ -225,9 +281,7 @@ int main() {
     std::vector<uint8_t> reusable_wire;
     reusable_wire.reserve(2048);
     const void* initial_wire_ptr = reusable_wire.data();
-    std::vector<uint8_t> reusable_plain;
-    reusable_plain.reserve(2048);
-    const void* initial_plain_ptr = reusable_plain.data();
+    std::span<const uint8_t> reusable_plain;
     for (size_t plen : {size_t(0), size_t(20), size_t(63), size_t(511), size_t(1380)}) {
         std::vector<uint8_t> pkt_in(plen);
         for (size_t i = 0; i < plen; ++i) pkt_in[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFFu);
@@ -237,7 +291,7 @@ int main() {
         assert(open_transport_packet(accepted->session.local_index,
                                      accepted->session.keys, resp_replay,
                                      reusable_wire.data(), reusable_wire.size(), reusable_plain));
-        assert(reusable_plain.data() == initial_plain_ptr);
+        assert(reusable_plain.data() == reusable_wire.data() + kTransportHeaderSize);
         if (plen == 0) {
             assert(reusable_plain.empty());
         } else {
