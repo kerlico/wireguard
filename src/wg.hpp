@@ -27,6 +27,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -305,7 +306,16 @@ std::optional<ResponderAccepted> respond_handshake(
 // Type 4 Transport Data packet framing:
 //   [4, 0, 0, 0, receiver_index(4 LE), counter(8 LE), AEAD(padded_ip_packet)]
 // Pads non-empty IP packets with zeros to a multiple of 16 bytes (up to `mtu`).
-// Seals directly in-place into `out_wire` with zero temporary buffer allocations.
+// Returns the initialized prefix of reusable storage, or an empty span on failure.
+// The input must not overlap storage. Consume the result before the next seal.
+std::span<uint8_t> seal_transport_packet_view(
+    uint32_t peer_index,
+    TransportKeys& keys,
+    const uint8_t* ip_packet,
+    size_t ip_len,
+    size_t mtu,
+    std::vector<uint8_t>& storage);
+
 bool seal_transport_packet_into(
     uint32_t peer_index,
     TransportKeys& keys,
@@ -322,14 +332,15 @@ std::optional<std::vector<uint8_t>> seal_transport_packet(
     size_t mtu);
 
 // Verifies counter against `replay`, opens Type 4 packet, advances `replay`,
-// and writes the decrypted padded payload (empty for keepalive) to `out_plaintext`.
+// and returns a view of the padded plaintext in the caller's datagram.
+// Failure clears the view and may overwrite the ciphertext.
 bool open_transport_packet(
     uint32_t expected_local_index,
     const TransportKeys& keys,
     ReplayWindow& replay,
-    const uint8_t* wire,
+    uint8_t* wire,
     size_t wire_len,
-    std::vector<uint8_t>& out_plaintext);
+    std::span<const uint8_t>& out_plaintext);
 
 }  // namespace kerlico::wg
 

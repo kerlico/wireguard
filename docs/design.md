@@ -83,7 +83,25 @@ stateDiagram-v2
 
 ## 6. Data plane
 
-Inner IPv4/IPv6 packets are terminated by the shared user-space stack (TCP state, UDP flows) and each inner flow becomes an ordinary `Handoff`, so the relay is the SDK data plane. ICMPv4 Echo Requests are answered inline without an outbound dial. The landing dialer mirrors this on the client side: one encrypted tunnel carrying the same inner stack.
+Each tunnel has a single receive loop. Linux drains up to four batches of 16 datagrams with `recvmmsg`. Other platforms drain at most 64 datagrams with `recvfrom` per poll. Inbound and landing use the same transport functions.
+
+```mermaid
+flowchart LR
+    RX["UDP receive slot"] --> CHECK["Check index, key lifetime and replay window"]
+    CHECK --> OPEN["Authenticate and decrypt in place"]
+    OPEN -->|"success only"| ACCEPT["Advance replay window and confirm session"]
+    ACCEPT -->|"nonempty"| TRIM["Trim IP padding and enforce inbound source policy"]
+    TRIM --> STACK["User-space IP stack"]
+    STACK --> PAD{"Padding needed?"}
+    PAD -->|"yes"| COPY["Copy IP packet and append zeros"]
+    COPY --> SEAL["Seal into the wire buffer"]
+    PAD -->|"no"| SEAL
+    SEAL --> TX["Send the initialized prefix"]
+```
+
+`EVP_AEAD_CTX_openv_detached` overwrites only the ciphertext region. A successful open lends a read-only span into the datagram. A failed open exposes no plaintext and cannot move the replay window or roaming endpoint. The SDK trims the span to the IPv4 or IPv6 length. The inbound checks the source against the peer's allowed CIDRs before calling the stack. The stack consumes the packet synchronously before the next receive reuses its slot. Inner TCP and UDP flows become ordinary `Handoff` objects. ICMPv4 Echo is answered inline.
+
+`EVP_AEAD_CTX_sealv` reads a full-MTU or already aligned IP packet directly from the stack's buffer. When padding is needed, the sender stages the packet and its zero suffix together and seals in place. Each sending thread keeps its vector at the largest size used. A wire packet is at most 65,504 bytes. Only the returned span reaches `send` or `sendto`, including when a short packet follows a long one. The landing applies reserved bytes to that same span.
 
 ## 7. Configuration
 
@@ -118,9 +136,18 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `wg` | BLAKE2s RFC 7693 vectors, HMAC, KDF, AEAD, key parsing, TAI64N, message marshal / unmarshal roundtrips |
-| `wg_inbound` | inbound ↔ landing: multi-chunk TCP across MTU, domain targets via DNS, UDP datagrams, dial failure → inner TCP RST|ACK, ICMPv4 Echo, unauthorized peer rejection and `remove_user` revocation, IPv6 carrier + inner IPv6 |
+| `wg` | BLAKE2s RFC 7693 vectors, HMAC, KDF, AEAD, key parsing, TAI64N, message roundtrips, in-place authentication and replay rejection, transport padding and exact send lengths |
+| `wg_inbound` | inbound ↔ landing: multi-chunk TCP across MTU, domain targets via DNS, UDP datagrams, dial failure → inner TCP RST and ACK, ICMPv4 Echo, roaming and source CIDR checks, unauthorized peer rejection and `remove_user` revocation, IPv6 carrier + inner IPv6 |
 
 ## 10. Performance
 
-The tunnel is UDP with one AEAD per packet; inner flows ride the SDK data plane. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques; no WireGuard-specific baseline is published yet.
+A local macOS arm64 Release microbenchmark compared the transport routines with `b56095f` using the same SDK (`da1411f`) and BoringSSL. Each iteration sealed and opened one packet with cached contexts and replay checking. Figures are medians of four runs per build in alternating order, with 1,024 warm-up iterations and 180,000 measured iterations per run. MTU was 1,380 bytes.
+
+| Inner bytes | Baseline CPU per iteration | Updated CPU per iteration | Baseline staging bytes per packet | Updated staging bytes per packet |
+|---|---:|---:|---:|---:|
+| Alternating 1,380 and 40 | 1,092 ns | 1,061 ns | 710 | 20 |
+| 1,380 | 1,798 ns | 1,783 ns | 1,380 | 0 |
+| 1,228 | 1,575 ns | 1,578 ns | 1,228 | 1,228 |
+| 40 | 350 ns | 336 ns | 40 | 40 |
+
+Staging counts only the IP bytes copied before sealing. With alternating sizes, the new path avoids zero-initializing an average of 1,332 bytes per iteration when the vectors grow back to full size. Both builds made zero steady-state C++ allocations in the measured loop. These figures exclude sockets and the IP stack. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared measurement method.

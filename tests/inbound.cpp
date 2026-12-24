@@ -389,31 +389,46 @@ int main() {
             0x45, 0x00, 0x00, 0x1c, 0x00, 0x01, 0x40, 0x00, 0x40, 0x01,
             0x00, 0x00, 10,   66,   0,    9,    10,   66,   0,    1,
             0x08, 0x00, 0xf7, 0xfc, 0x00, 0x01, 0x00, 0x02};
-        uint32_t ip_sum = 0;
-        for (size_t i = 0; i < 20; i += 2) {
-            ip_sum += (uint32_t(icmp_ip[i]) << 8) | icmp_ip[i + 1];
-        }
-        while (ip_sum >> 16) ip_sum = (ip_sum & 0xFFFFu) + (ip_sum >> 16);
-        uint16_t ip_csum = static_cast<uint16_t>(~ip_sum & 0xFFFFu);
-        icmp_ip[10] = static_cast<uint8_t>(ip_csum >> 8);
-        icmp_ip[11] = static_cast<uint8_t>(ip_csum & 0xFFu);
-
-        auto t4 = wg::seal_transport_packet(sess->peer_index, sess->keys,
-                                            icmp_ip.data(), icmp_ip.size(), 1380);
-        assert(t4.has_value());
-        assert(::sendto(raw_fd, t4->data(), t4->size(), 0,
-                        reinterpret_cast<sockaddr*>(&srv_addr), sizeof(srv_addr)) ==
-               static_cast<ssize_t>(t4->size()));
-
+        auto send_ping = [&](int fd, uint8_t source) {
+            auto ip = icmp_ip;
+            ip[15] = source;
+            uint32_t sum = 0;
+            for (size_t i = 0; i < 20; i += 2) {
+                sum += (uint32_t(ip[i]) << 8) | ip[i + 1];
+            }
+            while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+            ip[10] = static_cast<uint8_t>(~sum >> 8);
+            ip[11] = static_cast<uint8_t>(~sum);
+            auto packet = wg::seal_transport_packet(sess->peer_index, sess->keys,
+                                                    ip.data(), ip.size(), 1380);
+            assert(packet);
+            assert(::sendto(fd, packet->data(), packet->size(), 0,
+                            reinterpret_cast<sockaddr*>(&srv_addr), sizeof(srv_addr)) ==
+                   static_cast<ssize_t>(packet->size()));
+        };
+        send_ping(raw_fd, 9);
         rn = ::recv(raw_fd, rbuf, sizeof(rbuf), 0);
         assert(rn >= static_cast<ssize_t>(wg::kMinTransportSize));
         wg::ReplayWindow rw{};
-        std::vector<uint8_t> dec;
+        std::span<const uint8_t> dec;
         assert(wg::open_transport_packet(sess->local_index, sess->keys, rw,
                                          rbuf, static_cast<size_t>(rn), dec));
         assert(dec.size() >= 28);
         assert(dec[9] == 1);   // ICMPv4
         assert(dec[20] == 0);  // Echo Reply (type 0)
+        // A valid packet from a new UDP endpoint must receive its response there.
+        // First send a correctly authenticated request outside the peer's /32.
+        int roamed = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(roamed >= 0);
+        assert(::setsockopt(roamed, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+        send_ping(roamed, 10);
+        send_ping(roamed, 9);
+        rn = ::recv(roamed, rbuf, sizeof(rbuf), 0);
+        assert(rn >= static_cast<ssize_t>(wg::kMinTransportSize));
+        assert(wg::open_transport_packet(sess->local_index, sess->keys, rw,
+                                         rbuf, static_cast<size_t>(rn), dec));
+        assert(dec.size() >= 28 && dec[19] == 9 && dec[20] == 0);
+        ::close(roamed);
         ::close(raw_fd);
         assert(wg_server.remove_user("pinger@kerlico"));
     }
@@ -602,7 +617,7 @@ int main() {
         // Drain confirming keepalive + first UDP datagram to learn WgLanding's ephemeral UDP port.
         wg::ReplayWindow srv_rw1{};
         uint16_t cli_udp_port = 0;
-        std::vector<uint8_t> dec;
+        std::span<const uint8_t> dec;
         for (int tries = 0; tries < 5 && cli_udp_port == 0; ++tries) {
             n = ::recvfrom(srv_fd, buf, sizeof(buf), 0,
                            reinterpret_cast<sockaddr*>(&cli_ep), &cli_ep_len);
