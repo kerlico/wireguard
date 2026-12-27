@@ -690,8 +690,8 @@ std::optional<MessageCookieReply> MessageCookieReply::unmarshal(const uint8_t* d
     return msg;
 }
 
-std::optional<std::vector<uint8_t>> create_cookie_reply(
-    const PublicKey& responder_public,
+std::optional<std::vector<uint8_t>> create_cookie_reply_with_key(
+    const std::array<uint8_t, 32>& cookie_key,
     uint32_t receiver_index,
     const std::array<uint8_t, 16>& last_mac1,
     const std::array<uint8_t, 16>& cookie) {
@@ -700,10 +700,9 @@ std::optional<std::vector<uint8_t>> create_cookie_reply(
     if (RAND_bytes(reply.nonce.data(), reply.nonce.size()) != 1) {
         return std::nullopt;
     }
-    auto key = cookie_key_for(responder_public);
     EVP_AEAD_CTX ctx;
     if (EVP_AEAD_CTX_init(&ctx, EVP_aead_xchacha20_poly1305(),
-                          key.data(), key.size(), kTagSize, nullptr) != 1) {
+                          cookie_key.data(), cookie_key.size(), kTagSize, nullptr) != 1) {
         return std::nullopt;
     }
     size_t out_len = 0;
@@ -714,11 +713,21 @@ std::optional<std::vector<uint8_t>> create_cookie_reply(
                                cookie.data(), cookie.size(),
                                last_mac1.data(), last_mac1.size());
     EVP_AEAD_CTX_cleanup(&ctx);
-    OPENSSL_cleanse(key.data(), key.size());
     if (ok != 1 || out_len != reply.encrypted_cookie.size()) {
         return std::nullopt;
     }
     return reply.marshal();
+}
+
+std::optional<std::vector<uint8_t>> create_cookie_reply(
+    const PublicKey& responder_public,
+    uint32_t receiver_index,
+    const std::array<uint8_t, 16>& last_mac1,
+    const std::array<uint8_t, 16>& cookie) {
+    auto key = cookie_key_for(responder_public);
+    auto out = create_cookie_reply_with_key(key, receiver_index, last_mac1, cookie);
+    OPENSSL_cleanse(key.data(), key.size());
+    return out;
 }
 
 std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
@@ -753,17 +762,16 @@ std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
     return cookie;
 }
 
-bool verify_initiation_mac1(const PublicKey& responder_public,
-                            const uint8_t* init_wire,
-                            size_t init_len,
-                            uint32_t* out_sender_index,
-                            std::array<uint8_t, 16>* out_mac1) {
+bool verify_initiation_mac1_with_key(const std::array<uint8_t, 32>& m1_key,
+                                     const uint8_t* init_wire,
+                                     size_t init_len,
+                                     uint32_t* out_sender_index,
+                                     std::array<uint8_t, 16>* out_mac1) {
     if (init_wire == nullptr || init_len != kInitiationSize ||
         init_wire[0] != 1 || init_wire[1] != 0 || init_wire[2] != 0 || init_wire[3] != 0) {
         return false;
     }
-    auto my_m1_key = mac1_key_for(responder_public);
-    auto expected_m1 = mac1(my_m1_key, init_wire, kInitiationSize - 32);
+    auto expected_m1 = mac1(m1_key, init_wire, kInitiationSize - 32);
     if (CRYPTO_memcmp(expected_m1.data(), init_wire + kInitiationSize - 32, 16) != 0) {
         return false;
     }
@@ -775,6 +783,16 @@ bool verify_initiation_mac1(const PublicKey& responder_public,
         *out_mac1 = expected_m1;
     }
     return true;
+}
+
+bool verify_initiation_mac1(const PublicKey& responder_public,
+                            const uint8_t* init_wire,
+                            size_t init_len,
+                            uint32_t* out_sender_index,
+                            std::array<uint8_t, 16>* out_mac1) {
+    auto my_m1_key = mac1_key_for(responder_public);
+    return verify_initiation_mac1_with_key(my_m1_key, init_wire, init_len,
+                                           out_sender_index, out_mac1);
 }
 
 // -------------------------------------------------------- ReplayWindow ---
@@ -927,10 +945,27 @@ std::optional<CompletedSession> complete_handshake(
     kdf3(ck, tau, key, ck, state.psk.data(), state.psk.size());
     h = blake2s_concat(h.data(), h.size(), tau.data(), tau.size());
 
-    std::vector<uint8_t> empty_plain;
-    if (!aead_open_counter(key, 0, resp->enc_empty.data(), resp->enc_empty.size(),
-                           h.data(), h.size(), empty_plain) ||
-        !empty_plain.empty()) {
+    auto open_zero_nonce = [](const std::array<uint8_t, 32>& key,
+                              const uint8_t* ct, size_t ct_len,
+                              const uint8_t* ad, size_t ad_len,
+                              uint8_t* pt, size_t pt_cap, size_t& out_len) -> bool {
+        uint8_t nonce[12]{};
+        EVP_AEAD_CTX ctx;
+        if (EVP_AEAD_CTX_init(&ctx, EVP_aead_chacha20_poly1305(), key.data(), key.size(),
+                              kTagSize, nullptr) != 1) {
+            return false;
+        }
+        int ok = EVP_AEAD_CTX_open(&ctx, pt, &out_len, pt_cap,
+                                   nonce, sizeof(nonce), ct, ct_len, ad, ad_len);
+        EVP_AEAD_CTX_cleanup(&ctx);
+        return ok == 1;
+    };
+
+    uint8_t empty_plain[1]{};
+    size_t empty_len = 0;
+    if (!open_zero_nonce(key, resp->enc_empty.data(), resp->enc_empty.size(),
+                         h.data(), h.size(), empty_plain, 0, empty_len) ||
+        empty_len != 0) {
         return std::nullopt;
     }
 
@@ -976,10 +1011,20 @@ std::optional<ParsedInitiation> verify_and_extract_peer(
     std::array<uint8_t, 32> key{};
     kdf2(ck, key, ck, ss_er->data(), ss_er->size());
 
-    std::vector<uint8_t> peer_pub_vec;
-    if (!aead_open_counter(key, 0, msg->enc_static.data(), msg->enc_static.size(),
-                           h.data(), h.size(), peer_pub_vec) ||
-        peer_pub_vec.size() != 32) {
+    uint8_t peer_pub_buf[32]{};
+    size_t peer_pub_len = 0;
+    uint8_t zero_nonce[12]{};
+    EVP_AEAD_CTX ctx;
+    if (EVP_AEAD_CTX_init(&ctx, EVP_aead_chacha20_poly1305(), key.data(), key.size(),
+                          kTagSize, nullptr) != 1) {
+        return std::nullopt;
+    }
+    int open_ok = EVP_AEAD_CTX_open(&ctx, peer_pub_buf, &peer_pub_len, sizeof(peer_pub_buf),
+                                    zero_nonce, sizeof(zero_nonce),
+                                    msg->enc_static.data(), msg->enc_static.size(),
+                                    h.data(), h.size());
+    EVP_AEAD_CTX_cleanup(&ctx);
+    if (open_ok != 1 || peer_pub_len != 32) {
         return std::nullopt;
     }
     h = blake2s_concat(h.data(), h.size(),
@@ -987,7 +1032,7 @@ std::optional<ParsedInitiation> verify_and_extract_peer(
 
     ParsedInitiation parsed;
     parsed.msg = *msg;
-    std::memcpy(parsed.initiator_static.bytes.data(), peer_pub_vec.data(), 32);
+    std::memcpy(parsed.initiator_static.bytes.data(), peer_pub_buf, 32);
     parsed.chaining_key = ck;
     parsed.hash = h;
     return parsed;
@@ -1008,15 +1053,25 @@ std::optional<ResponderAccepted> respond_handshake(
     std::array<uint8_t, 32> key{};
     kdf2(ck, key, ck, ss_sr->data(), ss_sr->size());
 
-    std::vector<uint8_t> ts_vec;
-    if (!aead_open_counter(key, 0, parsed.msg.enc_timestamp.data(),
-                           parsed.msg.enc_timestamp.size(),
-                           h.data(), h.size(), ts_vec) ||
-        ts_vec.size() != 12) {
-        return std::nullopt;
-    }
     std::array<uint8_t, 12> ts{};
-    std::memcpy(ts.data(), ts_vec.data(), 12);
+    size_t ts_len = 0;
+    uint8_t zero_nonce[12]{};
+    {
+        EVP_AEAD_CTX ctx;
+        if (EVP_AEAD_CTX_init(&ctx, EVP_aead_chacha20_poly1305(), key.data(), key.size(),
+                              kTagSize, nullptr) != 1) {
+            return std::nullopt;
+        }
+        int ok = EVP_AEAD_CTX_open(&ctx, ts.data(), &ts_len, ts.size(),
+                                   zero_nonce, sizeof(zero_nonce),
+                                   parsed.msg.enc_timestamp.data(),
+                                   parsed.msg.enc_timestamp.size(),
+                                   h.data(), h.size());
+        EVP_AEAD_CTX_cleanup(&ctx);
+        if (ok != 1 || ts_len != 12) {
+            return std::nullopt;
+        }
+    }
     if (last_tai64n.has_value() &&
         std::memcmp(ts.data(), last_tai64n->data(), 12) <= 0) {
         return std::nullopt;
@@ -1050,17 +1105,25 @@ std::optional<ResponderAccepted> respond_handshake(
     kdf3(ck, tau, key, ck, preshared_key.data(), preshared_key.size());
     h = blake2s_concat(h.data(), h.size(), tau.data(), tau.size());
 
-    std::vector<uint8_t> enc_empty_vec;
-    if (!aead_seal_counter(key, 0, nullptr, 0, h.data(), h.size(), enc_empty_vec) ||
-        enc_empty_vec.size() != 16) {
-        return std::nullopt;
-    }
-
     MessageResponse resp;
     resp.sender_index = responder_index;
     resp.receiver_index = parsed.msg.sender_index;
     resp.ephemeral = eph_pub;
-    std::memcpy(resp.enc_empty.data(), enc_empty_vec.data(), 16);
+    {
+        size_t enc_len = 0;
+        EVP_AEAD_CTX ctx;
+        if (EVP_AEAD_CTX_init(&ctx, EVP_aead_chacha20_poly1305(), key.data(), key.size(),
+                              kTagSize, nullptr) != 1) {
+            return std::nullopt;
+        }
+        int ok = EVP_AEAD_CTX_seal(&ctx, resp.enc_empty.data(), &enc_len, resp.enc_empty.size(),
+                                   zero_nonce, sizeof(zero_nonce), nullptr, 0,
+                                   h.data(), h.size());
+        EVP_AEAD_CTX_cleanup(&ctx);
+        if (ok != 1 || enc_len != 16) {
+            return std::nullopt;
+        }
+    }
 
     auto wire = resp.marshal();
     auto resp_m1_key = mac1_key_for(parsed.initiator_static);

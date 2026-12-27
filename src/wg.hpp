@@ -188,6 +188,11 @@ std::optional<std::vector<uint8_t>> create_cookie_reply(
     uint32_t receiver_index,
     const std::array<uint8_t, 16>& last_mac1,
     const std::array<uint8_t, 16>& cookie);
+std::optional<std::vector<uint8_t>> create_cookie_reply_with_key(
+    const std::array<uint8_t, 32>& cookie_key,
+    uint32_t receiver_index,
+    const std::array<uint8_t, 16>& last_mac1,
+    const std::array<uint8_t, 16>& cookie);
 
 // Verifies and decrypts a 64-byte Type 3 CookieReply into a 16-byte cookie.
 std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
@@ -203,6 +208,11 @@ bool verify_initiation_mac1(const PublicKey& responder_public,
                             size_t init_len,
                             uint32_t* out_sender_index = nullptr,
                             std::array<uint8_t, 16>* out_mac1 = nullptr);
+bool verify_initiation_mac1_with_key(const std::array<uint8_t, 32>& m1_key,
+                                     const uint8_t* init_wire,
+                                     size_t init_len,
+                                     uint32_t* out_sender_index = nullptr,
+                                     std::array<uint8_t, 16>* out_mac1 = nullptr);
 
 struct TransportAead;
 

@@ -221,12 +221,18 @@ struct WgInbound::Impl {
         wg::PublicKey public_key{};
         std::array<uint8_t, 32> psk{};
         bool enforce_allowed_ips{false};
+        bool has_fast_v4_exact{false};
+        uint32_t fast_v4_exact_bits{0};
         std::vector<wg::stack::IpCidr> allowed_cidrs;
         std::optional<std::array<uint8_t, 12>> last_tai64n;
         bool has_handshake_time{false};
         std::chrono::steady_clock::time_point last_handshake_at{};
 
         AtomicEndpoint endpoint{};
+        // Single-thread (serve_thread_ RX owner only) cached endpoint avoiding seq-lock fences.
+        SockAddr rx_cached_ep{};
+        socklen_t rx_cached_ep_len{0};
+        bool rx_cached_ep_valid{false};
 
         std::shared_ptr<PeerSession> active_session;
         std::shared_ptr<PeerSession> pending_session;
@@ -257,9 +263,88 @@ struct WgInbound::Impl {
     uint16_t mtu_{1420};
     std::atomic<uint32_t> reject_after_sec_{wg::kRejectAfterTimeSec};
 
+    struct CompactWorkerReaper {
+        struct Entry {
+            CompactThread thread;
+            std::atomic<bool> done{false};
+        };
+        std::mutex mutex;
+        bool shutdown{false};
+        std::vector<std::shared_ptr<Entry>> workers;
+
+        ~CompactWorkerReaper() { join_all(); }
+
+        void begin_shutdown() {
+            std::lock_guard<std::mutex> lock(mutex);
+            shutdown = true;
+        }
+
+        bool spawn(std::function<void()> fn) {
+            std::vector<std::shared_ptr<Entry>> finished;
+            auto entry = std::make_shared<Entry>();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (shutdown) return false;
+                for (auto it = workers.begin(); it != workers.end();) {
+                    if ((*it)->done.load(std::memory_order_acquire)) {
+                        finished.push_back(std::move(*it));
+                        it = workers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                try {
+                    entry->thread = CompactThread([entry, fn = std::move(fn)]() mutable {
+                        fn();
+                        entry->done.store(true, std::memory_order_release);
+                    });
+                } catch (...) {
+                    return false;
+                }
+                workers.push_back(entry);
+            }
+            for (auto& w : finished) {
+                if (w->thread.joinable()) w->thread.join();
+            }
+            return true;
+        }
+
+        void reap_finished() {
+            std::vector<std::shared_ptr<Entry>> finished;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto it = workers.begin(); it != workers.end();) {
+                    if ((*it)->done.load(std::memory_order_acquire)) {
+                        finished.push_back(std::move(*it));
+                        it = workers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (auto& w : finished) {
+                if (w->thread.joinable()) w->thread.join();
+            }
+        }
+
+        void join_all() {
+            std::vector<std::shared_ptr<Entry>> all;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                shutdown = true;
+                all.swap(workers);
+            }
+            for (auto& w : all) {
+                if (w->thread.joinable()) w->thread.join();
+            }
+        }
+    };
+
     bool has_server_key_{false};
     wg::PrivateKey server_private_{};
     wg::PublicKey server_public_{};
+    std::array<uint8_t, 32> server_mac1_key_{};
+    std::array<uint8_t, 32> server_cookie_key_{};
 
     std::array<uint8_t, 32> cookie_secret_{};
     std::chrono::steady_clock::time_point cookie_secret_rotated_at_{std::chrono::steady_clock::now()};
@@ -280,12 +365,15 @@ struct WgInbound::Impl {
     std::shared_ptr<const PeerSnapshot> snapshot_;
     std::atomic<uint64_t> snapshot_epoch_{1};
 
-    // Single-RX-thread snapshot cache + 2-slot MRU (no mutex or refcount ops on steady-state RX).
+    // Single-RX-thread snapshot cache + MRU caches (no mutex or refcount ops on steady-state RX).
     uint64_t rx_snap_epoch_{0};
     std::shared_ptr<const PeerSnapshot> rx_snap_;
     uint32_t rx_mru_idx_[2]{0, 0};
     std::pair<PeerEntry*, PeerSession*> rx_mru_val_[2]{};
     size_t rx_mru_next_{0};
+    uint64_t rx_tx_mru_pid_{0};
+    PeerEntry* rx_tx_mru_peer_{nullptr};
+    PeerSession* rx_tx_mru_sess_{nullptr};
 
 #ifdef __linux__
     // RX-wave outbound batching: seal synchronous replies back-to-back into a
@@ -343,7 +431,7 @@ struct WgInbound::Impl {
     bool in_rx_wave_{false};
     std::chrono::steady_clock::time_point rx_wave_now_{};
     std::unique_ptr<wg::stack::UserSpaceStack> stack_;
-    wg::stack::WorkerReaper worker_reaper_;
+    CompactWorkerReaper worker_reaper_;
     std::atomic<uint32_t> pending_reap_{0};
     std::atomic<bool> stopping_{false};
     CompactThread serve_thread_;
@@ -382,6 +470,9 @@ struct WgInbound::Impl {
             rx_snap_epoch_ = snapshot_epoch_.load(std::memory_order_acquire);
             rx_mru_val_[0] = {};
             rx_mru_val_[1] = {};
+            rx_tx_mru_pid_ = 0;
+            rx_tx_mru_peer_ = nullptr;
+            rx_tx_mru_sess_ = nullptr;
         }
         return rx_snap_.get();
     }
@@ -443,6 +534,9 @@ struct WgInbound::Impl {
         rx_snap_.reset();
         rx_mru_val_[0] = {};
         rx_mru_val_[1] = {};
+        rx_tx_mru_pid_ = 0;
+        rx_tx_mru_peer_ = nullptr;
+        rx_tx_mru_sess_ = nullptr;
         OPENSSL_cleanse(server_private_.bytes.data(), server_private_.bytes.size());
         OPENSSL_cleanse(cookie_secret_.data(), cookie_secret_.size());
         if (udp_fd_ >= 0) {
@@ -495,6 +589,8 @@ struct WgInbound::Impl {
             }
             server_private_ = priv;
             server_public_ = pub;
+            server_mac1_key_ = wg::mac1_key_for(pub);
+            server_cookie_key_ = wg::cookie_key_for(pub);
             has_server_key_ = true;
         }
 
@@ -613,6 +709,10 @@ struct WgInbound::Impl {
         entry->public_key = pub;
         entry->psk = psk;
         entry->enforce_allowed_ips = !cidrs.empty();
+        if (cidrs.size() == 1 && cidrs[0].network.is_v4() && cidrs[0].prefix == 32) {
+            entry->has_fast_v4_exact = true;
+            std::memcpy(&entry->fast_v4_exact_bits, cidrs[0].network.bytes.data(), 4);
+        }
         entry->allowed_cidrs = std::move(cidrs);
 
         peers_by_email_[entry->email] = entry;
@@ -852,7 +952,8 @@ struct WgInbound::Impl {
         // 1. Validate MAC1 before any X25519 or CookieReply emission (whitepaper §5.4.7).
         uint32_t sender_idx = 0;
         std::array<uint8_t, 16> msg_mac1{};
-        if (!wg::verify_initiation_mac1(server_public_, data, len, &sender_idx, &msg_mac1)) {
+        if (!wg::verify_initiation_mac1_with_key(server_mac1_key_, data, len,
+                                                 &sender_idx, &msg_mac1)) {
             return;
         }
 
@@ -869,8 +970,8 @@ struct WgInbound::Impl {
         if (hs_window_count_ > kUnderLoadHandshakesPerSec) {
             auto expected_cookie = cookie_for_sockaddr(cookie_secret_, from);
             if (!wg::verify_mac2(data, len, expected_cookie)) {
-                auto cookie_wire = wg::create_cookie_reply(
-                    server_public_, sender_idx, msg_mac1, expected_cookie);
+                auto cookie_wire = wg::create_cookie_reply_with_key(
+                    server_cookie_key_, sender_idx, msg_mac1, expected_cookie);
                 if (cookie_wire.has_value() && udp_fd_ >= 0) {
                     (void)::sendto(udp_fd_, cookie_wire->data(), cookie_wire->size(), 0,
                                    reinterpret_cast<const sockaddr*>(&from), from_len);
@@ -882,7 +983,11 @@ struct WgInbound::Impl {
         auto parsed = wg::verify_and_extract_peer(server_private_, server_public_, data, len);
         if (!parsed.has_value()) return;
 
-        std::vector<uint8_t> response_wire;
+        // Snapshot peer metadata under peers_mutex_, run X25519 DH unlocked, then re-verify.
+        std::shared_ptr<PeerEntry> peer;
+        std::array<uint8_t, 32> psk{};
+        std::optional<std::array<uint8_t, 12>> last_tai64n;
+        uint32_t local_idx = 0;
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);
             auto it = peers_by_pubkey_.find(parsed->initiator_static);
@@ -890,20 +995,50 @@ struct WgInbound::Impl {
                 it->second->revoked.load(std::memory_order_acquire)) {
                 return;
             }
-            auto& peer = it->second;
-
-            // Per-peer handshake rate limit (20ms minimum interval) to prevent handshake flood CPU DoS.
+            peer = it->second;
             if (peer->has_handshake_time &&
                 (now - peer->last_handshake_at) <
                     std::chrono::milliseconds(wg::kMinHandshakeIntervalMs)) {
                 return;
             }
+            psk = peer->psk;
+            last_tai64n = peer->last_tai64n;
+            local_idx = allocate_session_index_locked();
+        }
 
-            uint32_t local_idx = allocate_session_index_locked();
-            auto accepted = wg::respond_handshake(server_private_, *parsed,
-                                                  peer->psk, peer->last_tai64n,
-                                                  local_idx);
-            if (!accepted.has_value()) return;
+        auto accepted = wg::respond_handshake(server_private_, *parsed,
+                                              psk, last_tai64n, local_idx);
+        OPENSSL_cleanse(psk.data(), psk.size());
+        if (!accepted.has_value()) return;
+
+        std::vector<uint8_t> response_wire;
+        {
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            if (stopping_.load(std::memory_order_relaxed) ||
+                peer->revoked.load(std::memory_order_acquire)) {
+                accepted->session.keys.cleanse();
+                return;
+            }
+            auto it = peers_by_pubkey_.find(parsed->initiator_static);
+            if (it == peers_by_pubkey_.end() || it->second != peer) {
+                accepted->session.keys.cleanse();
+                return;
+            }
+            if (peer->has_handshake_time &&
+                (now - peer->last_handshake_at) <
+                    std::chrono::milliseconds(wg::kMinHandshakeIntervalMs)) {
+                accepted->session.keys.cleanse();
+                return;
+            }
+            if (peer->last_tai64n.has_value() &&
+                std::memcmp(accepted->tai64n.data(), peer->last_tai64n->data(), 12) <= 0) {
+                accepted->session.keys.cleanse();
+                return;
+            }
+            if (sessions_by_index_.find(local_idx) != sessions_by_index_.end()) {
+                accepted->session.keys.cleanse();
+                return;
+            }
 
             peer->last_tai64n = accepted->tai64n;
             peer->last_handshake_at = now;
@@ -989,6 +1124,26 @@ struct WgInbound::Impl {
             }
         }
         peer->endpoint.update_if_changed(from, from_len);
+        if (from.ss_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(&from);
+            if (!peer->rx_cached_ep_valid || peer->rx_cached_ep.sa.sa_family != AF_INET ||
+                peer->rx_cached_ep.v4.sin_port != sin->sin_port ||
+                peer->rx_cached_ep.v4.sin_addr.s_addr != sin->sin_addr.s_addr) {
+                peer->rx_cached_ep.v4 = *sin;
+                peer->rx_cached_ep_len = from_len ? from_len : sizeof(sockaddr_in);
+                peer->rx_cached_ep_valid = true;
+            }
+        } else if (from.ss_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&from);
+            if (!peer->rx_cached_ep_valid || peer->rx_cached_ep.sa.sa_family != AF_INET6 ||
+                peer->rx_cached_ep.v6.sin6_port != sin6->sin6_port ||
+                peer->rx_cached_ep.v6.sin6_scope_id != sin6->sin6_scope_id ||
+                std::memcmp(&peer->rx_cached_ep.v6.sin6_addr, &sin6->sin6_addr, 16) != 0) {
+                peer->rx_cached_ep.v6 = *sin6;
+                peer->rx_cached_ep_len = from_len ? from_len : sizeof(sockaddr_in6);
+                peer->rx_cached_ep_valid = true;
+            }
+        }
 
         if (rx_plain_buf.empty()) {
             return;  // Keepalive.
@@ -999,14 +1154,21 @@ struct WgInbound::Impl {
             return;
         }
         if (peer->enforce_allowed_ips) {
-            bool matched = false;
-            for (const auto& cidr : peer->allowed_cidrs) {
-                if (cidr.contains(src_ip)) {
-                    matched = true;
-                    break;
+            if (peer->has_fast_v4_exact) {
+                if (!src_ip.is_v4() ||
+                    std::memcmp(src_ip.bytes.data(), &peer->fast_v4_exact_bits, 4) != 0) {
+                    return;
                 }
+            } else {
+                bool matched = false;
+                for (const auto& cidr : peer->allowed_cidrs) {
+                    if (cidr.contains(src_ip)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return;
             }
-            if (!matched) return;
         }
         stack_->receive_ip_packet(peer->peer_id, rx_plain_buf.data(), rx_plain_buf.size());
     }
@@ -1022,19 +1184,33 @@ struct WgInbound::Impl {
         const bool on_rx_thread = (current_rx_owner() == this);
         std::shared_ptr<const PeerSnapshot> pinned;
         const PeerSnapshot* snap = nullptr;
+        PeerEntry* peer = nullptr;
+        PeerSession* sess = nullptr;
         if (on_rx_thread) {
             snap = refresh_rx_snapshot();
+            if (!snap) return;
+            if (rx_tx_mru_peer_ && rx_tx_mru_pid_ == peer_id) {
+                peer = rx_tx_mru_peer_;
+                sess = rx_tx_mru_sess_;
+            } else {
+                const auto* pub = snap->by_peer_id.find(peer_id);
+                if (!pub || !pub->entry || !pub->active_session) return;
+                peer = pub->entry.get();
+                sess = pub->active_session.get();
+                rx_tx_mru_pid_ = peer_id;
+                rx_tx_mru_peer_ = peer;
+                rx_tx_mru_sess_ = sess;
+            }
         } else {
             std::lock_guard<std::mutex> slock(snap_lock_);
             pinned = snapshot_;
             snap = pinned.get();
+            if (!snap) return;
+            const auto* pub = snap->by_peer_id.find(peer_id);
+            if (!pub || !pub->entry || !pub->active_session) return;
+            peer = pub->entry.get();
+            sess = pub->active_session.get();
         }
-        if (!snap) return;
-
-        const auto* pub = snap->by_peer_id.find(peer_id);
-        if (!pub || !pub->entry || !pub->active_session) return;
-        PeerEntry* peer = pub->entry.get();
-        PeerSession* sess = pub->active_session.get();
         const auto now = (on_rx_thread && in_rx_wave_) ? rx_wave_now_
                                                        : std::chrono::steady_clock::now();
         const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
@@ -1044,8 +1220,14 @@ struct WgInbound::Impl {
         }
 
         SockAddr dst_ep;
+        const SockAddr* ep_ptr = &dst_ep;
         socklen_t dst_len = 0;
-        if (!peer->endpoint.load(dst_ep, dst_len)) return;
+        if (on_rx_thread && peer->rx_cached_ep_valid) {
+            ep_ptr = &peer->rx_cached_ep;
+            dst_len = peer->rx_cached_ep_len;
+        } else {
+            if (!peer->endpoint.load(dst_ep, dst_len)) return;
+        }
 
         uint64_t counter = 0;
         if (!sess->next_send_counter(counter)) return;
@@ -1067,7 +1249,7 @@ struct WgInbound::Impl {
                 const size_t idx = rx_tx_batch_.count++;
                 rx_tx_batch_.offsets[idx] = off;
                 rx_tx_batch_.lens[idx] = wire.size();
-                rx_tx_batch_.eps[idx] = dst_ep;
+                rx_tx_batch_.eps[idx] = *ep_ptr;
                 rx_tx_batch_.ep_lens[idx] = dst_len;
                 rx_tx_batch_.used += wire.size();
             }
@@ -1083,7 +1265,7 @@ struct WgInbound::Impl {
 
         if (!wire.empty() && udp_fd_ >= 0) {
             (void)::sendto(udp_fd_, wire.data(), wire.size(), 0,
-                           &dst_ep.sa, dst_len);
+                           &ep_ptr->sa, dst_len);
         }
     }
 
@@ -1120,7 +1302,9 @@ struct WgInbound::Impl {
                 if (!peer_ref->revoked.load(std::memory_order_acquire)) {
                     Handoff flow{std::move(node_tag), std::move(email), std::move(dest), stream};
                     ob->dispatch_node(std::move(flow), *st);
-                    stream->finish_downlink();
+                    if (!stream->is_adopted()) {
+                        stream->finish_downlink();
+                    }
                 } else {
                     stream->abort();
                 }
