@@ -1115,18 +1115,28 @@ std::span<uint8_t> seal_transport_packet_direct(
     std::memcpy(dst + 8, &counter, 8);
 
     uint8_t* body = dst + kTransportHeaderSize;
-    if (padded_len > ip_len) {
+    static constexpr uint8_t kZeroPad[16]{};
+    const size_t pad_len = padded_len - ip_len;
+    CRYPTO_IOVEC iov[2];
+    size_t niov = 0;
+    if (ip_len > 0 && pad_len > 0 && ip_len <= 128) {
         std::memcpy(body, ip_packet, ip_len);
-        std::memset(body + ip_len, 0, padded_len - ip_len);
-        ip_packet = body;
+        std::memset(body + ip_len, 0, pad_len);
+        iov[niov++] = CRYPTO_IOVEC{body, body, padded_len};
+    } else {
+        if (ip_len > 0) {
+            iov[niov++] = CRYPTO_IOVEC{body, ip_packet, ip_len};
+        }
+        if (pad_len > 0) {
+            iov[niov++] = CRYPTO_IOVEC{body + ip_len, kZeroPad, pad_len};
+        }
     }
 
     uint8_t nonce[12] = {0};
     std::memcpy(nonce + 4, dst + 8, 8);
 
-    const CRYPTO_IOVEC payload{body, ip_packet, padded_len};
     size_t tag_len = 0;
-    if (EVP_AEAD_CTX_sealv(&aead.send_ctx, &payload, 1,
+    if (EVP_AEAD_CTX_sealv(&aead.send_ctx, iov, niov,
                            body + padded_len, &tag_len, kTagSize,
                            nonce, sizeof(nonce), nullptr, 0) != 1 || tag_len != kTagSize) {
         return {};

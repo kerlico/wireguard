@@ -1,6 +1,7 @@
 #include "wg.hpp"
 #include "ip_stack.hpp"
 #include "kerlico/core/fast_containers.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -44,10 +45,10 @@ void set_nosigpipe_fd(int fd) {
 }
 
 void set_udp_socket_buffers_fd(int fd) {
-    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
         if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
     }
-    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
         if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
     }
 }
@@ -373,7 +374,7 @@ private:
         set_nonblocking_fd(wake_pipe_[1]);
 
         udp_fd_ = fd;
-        io_thread_ = std::thread([this]() { io_loop(); });
+        io_thread_ = CompactThread([this]() { io_loop(); });
         return true;
     }
 
@@ -428,6 +429,11 @@ private:
         has_last_sent_ = true;
         last_rekey_attempt_at_ = now;
         pending_handshake_ = hs;
+        has_pending_handshake_.store(true, std::memory_order_release);
+        if (wake_pipe_[1] >= 0) {
+            uint8_t b = 1;
+            (void)::write(wake_pipe_[1], &b, 1);
+        }
         return built;
     }
 
@@ -561,12 +567,69 @@ private:
         }
     }
 
-    void io_loop() {
+    static WgLandingTunnel*& current_rx_owner() noexcept {
+        thread_local WgLandingTunnel* owner = nullptr;
+        return owner;
+    }
+
 #ifdef __linux__
-        constexpr unsigned int kBatchSize = 16;
+    struct TxBatch {
+        static constexpr size_t kMaxPackets = 32;
+        static constexpr size_t kBufCap = 4096;
+        bool active{false};
+        size_t count{0};
+        size_t used{0};
+        AlignedRawBuf buf;
+        size_t offsets[kMaxPackets]{};
+        size_t lens[kMaxPackets]{};
+
+        void ensure_buf(size_t need) {
+            if (buf.capacity() < std::max(kBufCap, need)) {
+                buf.ensure_capacity(std::max(kBufCap, need), used);
+            }
+        }
+
+        void flush(int fd) noexcept {
+            if (count == 0 || fd < 0) {
+                count = 0;
+                used = 0;
+                return;
+            }
+            iovec iovs[kMaxPackets];
+            mmsghdr msgs[kMaxPackets]{};
+            for (size_t i = 0; i < count; ++i) {
+                iovs[i].iov_base = buf.data() + offsets[i];
+                iovs[i].iov_len = lens[i];
+                msgs[i].msg_hdr.msg_iov = &iovs[i];
+                msgs[i].msg_hdr.msg_iovlen = 1;
+            }
+            size_t sent = 0;
+            while (sent < count) {
+                int rc = ::sendmmsg(fd, msgs + sent,
+                                    static_cast<unsigned int>(count - sent), MSG_DONTWAIT);
+                if (rc <= 0) {
+                    if (rc < 0 && errno == EINTR) continue;
+                    break;
+                }
+                sent += static_cast<size_t>(rc);
+            }
+            count = 0;
+            used = 0;
+        }
+    };
+#endif
+
+    void io_loop() {
+        current_rx_owner() = this;
+        struct ResetRxOwner {
+            ~ResetRxOwner() { current_rx_owner() = nullptr; }
+        } reset_owner;
+#ifdef __linux__
+        constexpr unsigned int kBatchSize = 64;
         const size_t slot_size = std::max<size_t>(
             2048, std::min<size_t>(65'536, static_cast<size_t>(config_.mtu) + 256));
-        std::vector<uint8_t> batch_buf(kBatchSize * slot_size);
+        AlignedRawBuf batch_buf;
+        batch_buf.ensure_capacity(kBatchSize * slot_size);
         std::array<iovec, kBatchSize> iovs{};
         std::array<mmsghdr, kBatchSize> msgs{};
         for (unsigned int i = 0; i < kBatchSize; ++i) {
@@ -576,78 +639,127 @@ private:
             msgs[i].msg_hdr.msg_iovlen = 1;
         }
 #else
-        std::vector<uint8_t> buffer(65'536);
+        AlignedRawBuf buffer;
+        buffer.ensure_capacity(std::max<size_t>(
+            8192, std::min<size_t>(65'536, static_cast<size_t>(config_.mtu) + 512)));
 #endif
         auto last_tick = std::chrono::steady_clock::now();
         auto last_timer = last_tick;
+        bool drain_more = false;
 
         while (!stopping_.load(std::memory_order_relaxed)) {
-            pollfd pfds[2]{};
-            pfds[0].fd = udp_fd_;
-            pfds[0].events = POLLIN;
-            pfds[1].fd = wake_pipe_[0];
-            pfds[1].events = POLLIN;
+            bool rx_ready = drain_more;
+            drain_more = false;
+            if (!rx_ready) {
+                const size_t active_flows = stack_->active_tcp_count() + stack_->active_udp_count();
+                const LandingSnapshot* snap = refresh_rx_snapshot();
+                int timeout_ms = -1;
+                if (active_flows > 0) {
+                    timeout_ms = 25;
+                } else if ((snap && (snap->active || snap->previous || snap->pending_responder)) ||
+                           has_pending_handshake_.load(std::memory_order_acquire)) {
+                    timeout_ms = 250;
+                }
 
-            int rc = ::poll(pfds, 2, 25);
-            if (stopping_.load(std::memory_order_relaxed)) break;
+                pollfd pfds[2]{};
+                pfds[0].fd = udp_fd_;
+                pfds[0].events = POLLIN;
+                pfds[1].fd = wake_pipe_[0];
+                pfds[1].events = POLLIN;
 
-            if (rc > 0 && (pfds[1].revents & POLLIN)) {
-                uint8_t drain[64];
-                while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                int rc = ::poll(pfds, 2, timeout_ms);
                 if (stopping_.load(std::memory_order_relaxed)) break;
+
+                if (rc > 0 && (pfds[1].revents & POLLIN)) {
+                    uint8_t drain[64];
+                    while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                    if (stopping_.load(std::memory_order_relaxed)) break;
+                }
+
+                // Clear pending ICMP / socket error on connected UDP fd to avoid Linux POLLERR spin.
+                if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    clear_connected_udp_error(udp_fd_);
+                    if (pfds[0].revents & POLLNVAL) break;
+                }
+
+                rx_ready = (rc > 0 && (pfds[0].revents & POLLIN));
             }
 
-            // Clear pending ICMP / socket error on connected UDP fd to avoid Linux POLLERR spin.
-            if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                clear_connected_udp_error(udp_fd_);
-                if (pfds[0].revents & POLLNVAL) break;
-            }
-
-            if (rc > 0 && (pfds[0].revents & POLLIN)) {
+            if (rx_ready) {
+                const auto wave_now = std::chrono::steady_clock::now();
+                rx_wave_now_ = wave_now;
+                in_rx_wave_ = true;
 #ifdef __linux__
-                for (int round = 0; round < 4; ++round) {
-                    int got = ::recvmmsg(udp_fd_, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
-                    if (got <= 0) break;
+                rx_tx_batch_.active = true;
+                int got = ::recvmmsg(udp_fd_, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
+                if (got > 0) {
                     for (int i = 0; i < got; ++i) {
                         const size_t idx = static_cast<size_t>(i);
                         const size_t len = msgs[idx].msg_len;
                         if (len > 0 && !(msgs[idx].msg_hdr.msg_flags & MSG_TRUNC)) {
                             uint8_t* pkt = batch_buf.data() + idx * slot_size;
                             clear_reserved_in(pkt, len);
-                            handle_incoming_packet(pkt, len);
+                            handle_incoming_packet(pkt, len, wave_now);
                         }
                         msgs[idx].msg_hdr.msg_flags = 0;
                     }
-                    if (static_cast<unsigned int>(got) < kBatchSize) break;
+                    drain_more = (static_cast<unsigned int>(got) == kBatchSize);
                 }
+                rx_tx_batch_.flush(udp_fd_);
+                rx_tx_batch_.active = false;
 #else
-                for (int batch = 0; batch < 64; ++batch) {
-                    ssize_t n = ::recvfrom(udp_fd_, buffer.data(), buffer.size(), 0,
+                int batch = 0;
+                for (; batch < 64; ++batch) {
+                    ssize_t n = ::recvfrom(udp_fd_, buffer.data(), buffer.capacity(), 0,
                                            nullptr, nullptr);
                     if (n <= 0) break;
                     size_t len = static_cast<size_t>(n);
                     clear_reserved_in(buffer.data(), len);
-                    handle_incoming_packet(buffer.data(), len);
+                    handle_incoming_packet(buffer.data(), len, wave_now);
                 }
+                drain_more = (batch == 64);
 #endif
-            }
-
-            auto now = std::chrono::steady_clock::now();
-            if (now - last_tick >= std::chrono::milliseconds(25)) {
-                last_tick = now;
-                stack_->tick();
-            }
-            if (now - last_timer >= std::chrono::milliseconds(250)) {
-                last_timer = now;
-                run_session_timers(now);
+                in_rx_wave_ = false;
+                if (wave_now - last_tick >= std::chrono::milliseconds(25)) {
+                    const size_t active_flows =
+                        stack_->active_tcp_count() + stack_->active_udp_count();
+                    if (active_flows > 0) {
+                        last_tick = wave_now;
+                        stack_->tick();
+                    }
+                }
+                if (wave_now - last_timer >= std::chrono::milliseconds(250)) {
+                    const LandingSnapshot* snap = refresh_rx_snapshot();
+                    if ((snap && (snap->active || snap->previous || snap->pending_responder)) ||
+                        has_pending_handshake_.load(std::memory_order_acquire)) {
+                        last_timer = wave_now;
+                        run_session_timers(wave_now);
+                    }
+                }
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                const size_t active_flows =
+                    stack_->active_tcp_count() + stack_->active_udp_count();
+                if (active_flows > 0 && now - last_tick >= std::chrono::milliseconds(25)) {
+                    last_tick = now;
+                    stack_->tick();
+                }
+                const LandingSnapshot* snap = refresh_rx_snapshot();
+                if ((snap && (snap->active || snap->previous || snap->pending_responder)) ||
+                    has_pending_handshake_.load(std::memory_order_acquire)) {
+                    if (now - last_timer >= std::chrono::milliseconds(250)) {
+                        last_timer = now;
+                        run_session_timers(now);
+                    }
+                }
             }
         }
     }
 
-    void handle_incoming_packet(uint8_t* data, size_t len) {
+    void handle_incoming_packet(uint8_t* data, size_t len,
+                                std::chrono::steady_clock::time_point now) {
         if (len < 4) return;
         const uint8_t type = data[0];
-        const auto now = std::chrono::steady_clock::now();
 
         if (type == 1 && len == wg::kInitiationSize) {
             // Upstream WireGuard server initiated a Type 1 rekey / restart handshake.
@@ -732,6 +844,7 @@ private:
                 }
                 promote_session_locked(std::move(next));
                 pending_handshake_.reset();
+                has_pending_handshake_.store(false, std::memory_order_release);
                 if (has_keepalive) {
                     need_passive_keepalive_.store(false, std::memory_order_relaxed);
                     last_tx_ns_.store(now_ns(now), std::memory_order_relaxed);
@@ -817,16 +930,47 @@ private:
         if (storage.capacity() < 2048) {
             storage.ensure_capacity(2048);
         }
-        std::shared_ptr<ActiveSession> sess;
-        {
+        const bool on_rx_thread = (current_rx_owner() == this);
+        std::shared_ptr<ActiveSession> pinned;
+        ActiveSession* sess = nullptr;
+        if (on_rx_thread) {
+            const LandingSnapshot* snap = refresh_rx_snapshot();
+            if (snap) sess = snap->active.get();
+        } else {
             std::lock_guard<std::mutex> lock(snap_lock_);
-            if (snapshot_) sess = snapshot_->active;
+            if (snapshot_) pinned = snapshot_->active;
+            sess = pinned.get();
         }
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = (on_rx_thread && in_rx_wave_) ? rx_wave_now_
+                                                       : std::chrono::steady_clock::now();
         if (!sess || !sess->is_valid(now) || !sess->aead) return;
         uint64_t counter = 0;
         if (!sess->next_send_counter(counter)) return;
         const size_t needed = wg::kTransportHeaderSize + ip_pkt.size() + 16 + wg::kTagSize;
+#ifdef __linux__
+        if (on_rx_thread && rx_tx_batch_.active) {
+            rx_tx_batch_.ensure_buf(needed);
+            if (rx_tx_batch_.count >= TxBatch::kMaxPackets ||
+                rx_tx_batch_.used + needed > rx_tx_batch_.buf.capacity()) {
+                rx_tx_batch_.flush(udp_fd_);
+            }
+            const size_t off = rx_tx_batch_.used;
+            auto wire = wg::seal_transport_packet_direct(
+                sess->peer_index, counter, *sess->aead,
+                ip_pkt.data(), ip_pkt.size(), config_.mtu,
+                rx_tx_batch_.buf.data() + off, rx_tx_batch_.buf.capacity() - off);
+            if (!wire.empty()) {
+                need_passive_keepalive_.store(false, std::memory_order_relaxed);
+                last_tx_ns_.store(now_ns(now), std::memory_order_relaxed);
+                apply_reserved_out(wire);
+                const size_t idx = rx_tx_batch_.count++;
+                rx_tx_batch_.offsets[idx] = off;
+                rx_tx_batch_.lens[idx] = wire.size();
+                rx_tx_batch_.used += wire.size();
+            }
+            return;
+        }
+#endif
         if (storage.capacity() < needed) storage.ensure_capacity(needed);
         auto wire = wg::seal_transport_packet_direct(
             sess->peer_index, counter, *sess->aead,
@@ -855,7 +999,13 @@ private:
     int udp_fd_{-1};
     int wake_pipe_[2]{-1, -1};
     std::atomic<bool> stopping_{false};
-    std::thread io_thread_;
+    std::atomic<bool> has_pending_handshake_{false};
+    CompactThread io_thread_;
+#ifdef __linux__
+    TxBatch rx_tx_batch_;
+#endif
+    bool in_rx_wave_{false};
+    std::chrono::steady_clock::time_point rx_wave_now_{};
     std::unique_ptr<wg::stack::UserSpaceStack> stack_;
 
     std::mutex handshake_mutex_;

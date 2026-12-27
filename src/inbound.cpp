@@ -1,6 +1,7 @@
 #include "wg.hpp"
 #include "ip_stack.hpp"
 #include "kerlico/core/fast_containers.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -45,10 +46,10 @@ void set_nosigpipe(int fd) {
 }
 
 void set_udp_socket_buffers(int fd) {
-    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
         if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
     }
-    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
         if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
     }
 }
@@ -81,6 +82,14 @@ std::array<uint8_t, 16> cookie_for_sockaddr(const std::array<uint8_t, 32>& secre
 }
 
 }  // namespace
+
+struct SockAddr {
+    union {
+        sockaddr sa;
+        sockaddr_in v4;
+        sockaddr_in6 v6;
+    };
+};
 
 struct AtomicEndpoint {
     std::atomic<uint64_t> seq{0};  // even = stable, odd = updating
@@ -134,7 +143,7 @@ struct AtomicEndpoint {
         seq.fetch_add(1, std::memory_order_release);
     }
 
-    bool load(sockaddr_storage& out, socklen_t& out_len) const noexcept {
+    bool load(SockAddr& out, socklen_t& out_len) const noexcept {
         for (;;) {
             const uint64_t s1 = seq.load(std::memory_order_acquire);
             if (s1 & 1u) continue;
@@ -148,23 +157,22 @@ struct AtomicEndpoint {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (seq.load(std::memory_order_relaxed) != s1) continue;
             if (!v) return false;
-            std::memset(&out, 0, sizeof(out));
             if (fam == AF_INET) {
-                auto* sin = reinterpret_cast<sockaddr_in*>(&out);
-                sin->sin_family = AF_INET;
-                sin->sin_port = p;
+                std::memset(&out.v4, 0, sizeof(out.v4));
+                out.v4.sin_family = AF_INET;
+                out.v4.sin_port = p;
                 const uint32_t a = static_cast<uint32_t>(lo);
-                std::memcpy(&sin->sin_addr, &a, 4);
+                std::memcpy(&out.v4.sin_addr, &a, 4);
                 out_len = l ? l : sizeof(sockaddr_in);
                 return true;
             }
             if (fam == AF_INET6) {
-                auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out);
-                sin6->sin6_family = AF_INET6;
-                sin6->sin6_port = p;
-                sin6->sin6_scope_id = sc;
-                std::memcpy(&sin6->sin6_addr, &hi, 8);
-                std::memcpy(reinterpret_cast<uint8_t*>(&sin6->sin6_addr) + 8, &lo, 8);
+                std::memset(&out.v6, 0, sizeof(out.v6));
+                out.v6.sin6_family = AF_INET6;
+                out.v6.sin6_port = p;
+                out.v6.sin6_scope_id = sc;
+                std::memcpy(&out.v6.sin6_addr, &hi, 8);
+                std::memcpy(reinterpret_cast<uint8_t*>(&out.v6.sin6_addr) + 8, &lo, 8);
                 out_len = l ? l : sizeof(sockaddr_in6);
                 return true;
             }
@@ -235,6 +243,8 @@ struct WgInbound::Impl {
         FlatHashMap<uint32_t, std::pair<std::shared_ptr<PeerEntry>, std::shared_ptr<PeerSession>>>
             by_index;
         FlatHashMap<uint64_t, PublishedPeer> by_peer_id;
+        bool has_sessions{false};
+        std::chrono::steady_clock::time_point earliest_session_created{};
     };
 
     std::string tag_;
@@ -277,10 +287,66 @@ struct WgInbound::Impl {
     std::pair<PeerEntry*, PeerSession*> rx_mru_val_[2]{};
     size_t rx_mru_next_{0};
 
+#ifdef __linux__
+    // RX-wave outbound batching: seal synchronous replies back-to-back into a
+    // contiguous AlignedRawBuf and flush once at wave end via sendmmsg.
+    struct TxBatch {
+        static constexpr size_t kMaxPackets = 32;
+        static constexpr size_t kBufCap = 4096;
+        bool active{false};
+        size_t count{0};
+        size_t used{0};
+        AlignedRawBuf buf;
+        size_t offsets[kMaxPackets]{};
+        size_t lens[kMaxPackets]{};
+        SockAddr eps[kMaxPackets]{};
+        socklen_t ep_lens[kMaxPackets]{};
+
+        void ensure_buf(size_t need) {
+            if (buf.capacity() < std::max(kBufCap, need)) {
+                buf.ensure_capacity(std::max(kBufCap, need), used);
+            }
+        }
+
+        void flush(int fd) noexcept {
+            if (count == 0 || fd < 0) {
+                count = 0;
+                used = 0;
+                return;
+            }
+            iovec iovs[kMaxPackets];
+            mmsghdr msgs[kMaxPackets]{};
+            for (size_t i = 0; i < count; ++i) {
+                iovs[i].iov_base = buf.data() + offsets[i];
+                iovs[i].iov_len = lens[i];
+                msgs[i].msg_hdr.msg_name = &eps[i].sa;
+                msgs[i].msg_hdr.msg_namelen = ep_lens[i];
+                msgs[i].msg_hdr.msg_iov = &iovs[i];
+                msgs[i].msg_hdr.msg_iovlen = 1;
+            }
+            size_t sent = 0;
+            while (sent < count) {
+                int rc = ::sendmmsg(fd, msgs + sent,
+                                    static_cast<unsigned int>(count - sent), MSG_DONTWAIT);
+                if (rc <= 0) {
+                    if (rc < 0 && errno == EINTR) continue;
+                    break;
+                }
+                sent += static_cast<size_t>(rc);
+            }
+            count = 0;
+            used = 0;
+        }
+    };
+    TxBatch rx_tx_batch_;
+#endif
+    bool in_rx_wave_{false};
+    std::chrono::steady_clock::time_point rx_wave_now_{};
     std::unique_ptr<wg::stack::UserSpaceStack> stack_;
     wg::stack::WorkerReaper worker_reaper_;
+    std::atomic<uint32_t> pending_reap_{0};
     std::atomic<bool> stopping_{false};
-    std::thread serve_thread_;
+    CompactThread serve_thread_;
 
     static const Impl*& current_rx_owner() noexcept {
         thread_local const Impl* owner = nullptr;
@@ -291,6 +357,12 @@ struct WgInbound::Impl {
         auto next = std::make_shared<PeerSnapshot>();
         for (const auto& [idx, pair] : sessions_by_index_) {
             next->by_index.insert_or_assign(idx, pair);
+            if (pair.second) {
+                if (!next->has_sessions || pair.second->created_at < next->earliest_session_created) {
+                    next->has_sessions = true;
+                    next->earliest_session_created = pair.second->created_at;
+                }
+            }
         }
         for (const auto& [pid, peer] : peers_by_id_) {
             next->by_peer_id.insert_or_assign(pid, PublishedPeer{peer, peer->active_session});
@@ -492,7 +564,7 @@ struct WgInbound::Impl {
         set_nonblocking(wake_pipe_[1]);
 
         udp_fd_ = fd;
-        serve_thread_ = std::thread([this]() { serve_loop(); });
+        serve_thread_ = CompactThread([this]() { serve_loop(); });
         return true;
     }
 
@@ -610,10 +682,11 @@ struct WgInbound::Impl {
             ~RxGuard() { current_rx_owner() = nullptr; }
         } rx_guard;
 #ifdef __linux__
-        constexpr unsigned int kBatchSize = 16;
+        constexpr unsigned int kBatchSize = 64;
         const size_t slot_size = std::max<size_t>(
             2048, std::min<size_t>(65'536, static_cast<size_t>(mtu_) + 256));
-        std::vector<uint8_t> batch_buf(kBatchSize * slot_size);
+        AlignedRawBuf batch_buf;
+        batch_buf.ensure_capacity(kBatchSize * slot_size);
         std::array<iovec, kBatchSize> iovs{};
         std::array<mmsghdr, kBatchSize> msgs{};
         std::array<sockaddr_storage, kBatchSize> addrs{};
@@ -626,90 +699,156 @@ struct WgInbound::Impl {
             msgs[i].msg_hdr.msg_iovlen = 1;
         }
 #else
-        std::vector<uint8_t> buffer(65'536);
+        AlignedRawBuf buffer;
+        buffer.ensure_capacity(std::max<size_t>(
+            8192, std::min<size_t>(65'536, static_cast<size_t>(mtu_) + 512)));
+        sockaddr_storage from{};
 #endif
         auto last_tick = std::chrono::steady_clock::now();
-        auto last_maint = last_tick;
+        bool drain_more = false;
 
         while (!stopping_.load(std::memory_order_relaxed)) {
-            pollfd pfds[2]{};
-            pfds[0].fd = udp_fd_;
-            pfds[0].events = POLLIN;
-            pfds[1].fd = wake_pipe_[0];
-            pfds[1].events = POLLIN;
+            if (pending_reap_.exchange(0, std::memory_order_acq_rel) > 0) {
+                worker_reaper_.reap_finished();
+            }
 
-            int rc = ::poll(pfds, 2, 25);
-            if (stopping_.load(std::memory_order_relaxed)) break;
+            bool rx_ready = drain_more;
+            drain_more = false;
+            if (!rx_ready) {
+                const size_t active_flows = stack_->active_tcp_count() + stack_->active_udp_count();
+                const PeerSnapshot* snap = refresh_rx_snapshot();
+                int timeout_ms = -1;
+                if (active_flows > 0) {
+                    timeout_ms = 25;
+                } else if (snap && snap->has_sessions) {
+                    const auto zeroize_at = snap->earliest_session_created +
+                        std::chrono::seconds(
+                            static_cast<uint64_t>(reject_after_sec_.load(std::memory_order_relaxed)) * 3);
+                    const auto now_t = std::chrono::steady_clock::now();
+                    if (zeroize_at <= now_t) {
+                        timeout_ms = 1;
+                    } else {
+                        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            zeroize_at - now_t).count();
+                        timeout_ms = static_cast<int>(std::clamp<int64_t>(rem, 1, 60'000));
+                    }
+                }
 
-            if (rc > 0 && (pfds[1].revents & POLLIN)) {
-                uint8_t drain[64];
-                while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
-                refresh_rx_snapshot();
+                pollfd pfds[2]{};
+                pfds[0].fd = udp_fd_;
+                pfds[0].events = POLLIN;
+                pfds[1].fd = wake_pipe_[0];
+                pfds[1].events = POLLIN;
+
+                int rc = ::poll(pfds, 2, timeout_ms);
                 if (stopping_.load(std::memory_order_relaxed)) break;
+
+                if (rc > 0 && (pfds[1].revents & POLLIN)) {
+                    uint8_t drain[64];
+                    while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                    refresh_rx_snapshot();
+                    if (stopping_.load(std::memory_order_relaxed)) break;
+                }
+
+                if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    clear_udp_socket_error(udp_fd_);
+                    if (pfds[0].revents & POLLNVAL) break;
+                }
+
+                rx_ready = (rc > 0 && (pfds[0].revents & POLLIN));
             }
 
-            if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                clear_udp_socket_error(udp_fd_);
-                if (pfds[0].revents & POLLNVAL) break;
-            }
-
-            if (rc > 0 && (pfds[0].revents & POLLIN)) {
+            if (rx_ready) {
+                const auto wave_now = std::chrono::steady_clock::now();
+                rx_wave_now_ = wave_now;
+                in_rx_wave_ = true;
 #ifdef __linux__
-                for (int round = 0; round < 4; ++round) {
-                    int got = ::recvmmsg(udp_fd_, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
-                    if (got <= 0) break;
+                rx_tx_batch_.active = true;
+                int got = ::recvmmsg(udp_fd_, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
+                if (got > 0) {
                     for (int i = 0; i < got; ++i) {
                         const size_t idx = static_cast<size_t>(i);
                         const size_t dlen = msgs[idx].msg_len;
                         const socklen_t flen = msgs[idx].msg_hdr.msg_namelen;
                         if (dlen > 0 && !(msgs[idx].msg_hdr.msg_flags & MSG_TRUNC)) {
                             handle_udp_datagram(batch_buf.data() + idx * slot_size,
-                                                dlen, addrs[idx], flen);
+                                                dlen, addrs[idx], flen, wave_now);
                         }
                         msgs[idx].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
                         msgs[idx].msg_hdr.msg_flags = 0;
                     }
-                    if (static_cast<unsigned int>(got) < kBatchSize) break;
+                    drain_more = (static_cast<unsigned int>(got) == kBatchSize);
                 }
+                rx_tx_batch_.flush(udp_fd_);
+                rx_tx_batch_.active = false;
 #else
-                for (int batch = 0; batch < 64; ++batch) {
-                    sockaddr_storage from{};
+                int batch = 0;
+                for (; batch < 64; ++batch) {
                     socklen_t from_len = sizeof(from);
-                    ssize_t n = ::recvfrom(udp_fd_, buffer.data(), buffer.size(), 0,
+                    ssize_t n = ::recvfrom(udp_fd_, buffer.data(), buffer.capacity(), 0,
                                            reinterpret_cast<sockaddr*>(&from), &from_len);
                     if (n <= 0) break;
                     handle_udp_datagram(buffer.data(), static_cast<size_t>(n),
-                                        from, from_len);
+                                        from, from_len, wave_now);
                 }
+                drain_more = (batch == 64);
 #endif
-            }
-
-            auto now = std::chrono::steady_clock::now();
-            if (now - last_tick >= std::chrono::milliseconds(25)) {
-                last_tick = now;
-                stack_->tick();
-            }
-            if (now - last_maint >= std::chrono::seconds(1)) {
-                last_maint = now;
-                maintain_sessions(now);
-                worker_reaper_.reap_finished();
+                in_rx_wave_ = false;
+                if (wave_now - last_tick >= std::chrono::milliseconds(25)) {
+                    const size_t active_flows =
+                        stack_->active_tcp_count() + stack_->active_udp_count();
+                    if (active_flows > 0) {
+                        last_tick = wave_now;
+                        stack_->tick();
+                    }
+                    const PeerSnapshot* snap = refresh_rx_snapshot();
+                    if (snap && snap->has_sessions) {
+                        const auto zeroize_at = snap->earliest_session_created +
+                            std::chrono::seconds(
+                                static_cast<uint64_t>(
+                                    reject_after_sec_.load(std::memory_order_relaxed)) * 3);
+                        if (wave_now >= zeroize_at) {
+                            maintain_sessions(wave_now);
+                        }
+                    }
+                }
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                const size_t active_flows =
+                    stack_->active_tcp_count() + stack_->active_udp_count();
+                if (active_flows > 0 && now - last_tick >= std::chrono::milliseconds(25)) {
+                    last_tick = now;
+                    stack_->tick();
+                }
+                const PeerSnapshot* snap = refresh_rx_snapshot();
+                if (snap && snap->has_sessions) {
+                    const auto zeroize_at = snap->earliest_session_created +
+                        std::chrono::seconds(
+                            static_cast<uint64_t>(
+                                reject_after_sec_.load(std::memory_order_relaxed)) * 3);
+                    if (now >= zeroize_at) {
+                        maintain_sessions(now);
+                    }
+                }
             }
         }
     }
 
     void handle_udp_datagram(uint8_t* data, size_t len,
-                             const sockaddr_storage& from, socklen_t from_len) {
+                             const sockaddr_storage& from, socklen_t from_len,
+                             std::chrono::steady_clock::time_point now) {
         if (len < 4) return;
         uint8_t msg_type = data[0];
         if (msg_type == 1 && len == wg::kInitiationSize) {
-            handle_handshake_initiation(data, len, from, from_len);
+            handle_handshake_initiation(data, len, from, from_len, now);
         } else if (msg_type == 4 && len >= wg::kMinTransportSize) {
-            handle_transport_data(data, len, from, from_len);
+            handle_transport_data(data, len, from, from_len, now);
         }
     }
 
     void handle_handshake_initiation(const uint8_t* data, size_t len,
-                                     const sockaddr_storage& from, socklen_t from_len) {
+                                     const sockaddr_storage& from, socklen_t from_len,
+                                     std::chrono::steady_clock::time_point now) {
         // 1. Validate MAC1 before any X25519 or CookieReply emission (whitepaper §5.4.7).
         uint32_t sender_idx = 0;
         std::array<uint8_t, 16> msg_mac1{};
@@ -718,7 +857,6 @@ struct WgInbound::Impl {
         }
 
         // 2. Under-load CookieReply (Type 3) / MAC2 verification.
-        auto now = std::chrono::steady_clock::now();
         if (now - cookie_secret_rotated_at_ >= std::chrono::seconds(wg::kCookieLifetimeSec)) {
             (void)RAND_bytes(cookie_secret_.data(), cookie_secret_.size());
             cookie_secret_rotated_at_ = now;
@@ -797,10 +935,10 @@ struct WgInbound::Impl {
     }
 
     void handle_transport_data(uint8_t* data, size_t len,
-                               const sockaddr_storage& from, socklen_t from_len) {
+                               const sockaddr_storage& from, socklen_t from_len,
+                               std::chrono::steady_clock::time_point now) {
         uint32_t receiver_idx = 0;
         std::memcpy(&receiver_idx, data + 4, 4);
-        const auto now = std::chrono::steady_clock::now();
         const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
 
         const PeerSnapshot* snap = refresh_rx_snapshot();
@@ -881,9 +1019,10 @@ struct WgInbound::Impl {
             storage.ensure_capacity(2048);
         }
 
+        const bool on_rx_thread = (current_rx_owner() == this);
         std::shared_ptr<const PeerSnapshot> pinned;
         const PeerSnapshot* snap = nullptr;
-        if (current_rx_owner() == this) {
+        if (on_rx_thread) {
             snap = refresh_rx_snapshot();
         } else {
             std::lock_guard<std::mutex> slock(snap_lock_);
@@ -896,14 +1035,15 @@ struct WgInbound::Impl {
         if (!pub || !pub->entry || !pub->active_session) return;
         PeerEntry* peer = pub->entry.get();
         PeerSession* sess = pub->active_session.get();
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = (on_rx_thread && in_rx_wave_) ? rx_wave_now_
+                                                       : std::chrono::steady_clock::now();
         const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
         if (peer->revoked.load(std::memory_order_acquire) ||
             sess->is_expired(now, reject_sec) || !sess->aead) {
             return;
         }
 
-        sockaddr_storage dst_ep{};
+        SockAddr dst_ep;
         socklen_t dst_len = 0;
         if (!peer->endpoint.load(dst_ep, dst_len)) return;
 
@@ -911,6 +1051,30 @@ struct WgInbound::Impl {
         if (!sess->next_send_counter(counter)) return;
 
         const size_t needed = wg::kTransportHeaderSize + ip_pkt.size() + 16 + wg::kTagSize;
+#ifdef __linux__
+        if (on_rx_thread && rx_tx_batch_.active) {
+            rx_tx_batch_.ensure_buf(needed);
+            if (rx_tx_batch_.count >= TxBatch::kMaxPackets ||
+                rx_tx_batch_.used + needed > rx_tx_batch_.buf.capacity()) {
+                rx_tx_batch_.flush(udp_fd_);
+            }
+            const size_t off = rx_tx_batch_.used;
+            auto wire = wg::seal_transport_packet_direct(
+                sess->peer_index, counter, *sess->aead,
+                ip_pkt.data(), ip_pkt.size(), mtu_,
+                rx_tx_batch_.buf.data() + off, rx_tx_batch_.buf.capacity() - off);
+            if (!wire.empty()) {
+                const size_t idx = rx_tx_batch_.count++;
+                rx_tx_batch_.offsets[idx] = off;
+                rx_tx_batch_.lens[idx] = wire.size();
+                rx_tx_batch_.eps[idx] = dst_ep;
+                rx_tx_batch_.ep_lens[idx] = dst_len;
+                rx_tx_batch_.used += wire.size();
+            }
+            return;
+        }
+#endif
+
         if (storage.capacity() < needed) storage.ensure_capacity(needed);
         auto wire = wg::seal_transport_packet_direct(
             sess->peer_index, counter, *sess->aead,
@@ -919,7 +1083,7 @@ struct WgInbound::Impl {
 
         if (!wire.empty() && udp_fd_ >= 0) {
             (void)::sendto(udp_fd_, wire.data(), wire.size(), 0,
-                           reinterpret_cast<const sockaddr*>(&dst_ep), dst_len);
+                           &dst_ep.sa, dst_len);
         }
     }
 
@@ -950,7 +1114,7 @@ struct WgInbound::Impl {
         Stats* st = &stats_;
         std::string node_tag = tag_;
         bool spawned = worker_reaper_.spawn(
-            [ob, st, node_tag = std::move(node_tag),
+            [this, ob, st, node_tag = std::move(node_tag),
              peer_ref = std::move(peer_ref), email = std::move(email),
              dest = std::move(dest), stream]() mutable {
                 if (!peer_ref->revoked.load(std::memory_order_acquire)) {
@@ -960,6 +1124,8 @@ struct WgInbound::Impl {
                 } else {
                     stream->abort();
                 }
+                pending_reap_.fetch_add(1, std::memory_order_release);
+                wake();
             });
         if (!spawned) {
             stream->abort();
@@ -991,6 +1157,7 @@ uint16_t WgInbound::bound_port() const {
 
 void WgInbound::set_reject_after_seconds_for_test(uint32_t seconds) {
     impl_->reject_after_sec_.store(std::max<uint32_t>(1u, seconds), std::memory_order_relaxed);
+    impl_->wake();
 }
 
 }  // namespace kerlico
