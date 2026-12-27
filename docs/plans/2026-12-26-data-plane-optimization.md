@@ -40,7 +40,7 @@ flowchart LR
 
 ### Prerequisite: Complete `Phase 0` (`sdk/kerlico/ip_stack`) first
 
-Complete and verify `Phase 0` in `/Users/fengyuchen/Desktop/kerlico` ([`docs/plans/2026-12-26-remaining-protocols-data-plane.md`](../../../../kerlico/docs/plans/2026-12-26-remaining-protocols-data-plane.md#phase-0-shared-sdkkerlicoip_stack-data-plane-redesign)) before modifying `kerlico/wireguard`.
+Complete and verify `Phase 0` in `kerlico/kerlico` (`docs/plans/2026-12-26-remaining-protocols-data-plane.md` `#phase-0-shared-sdkkerlicoip_stack-data-plane-redesign`) before modifying `kerlico/wireguard`.
 
 ### Rank 1: Lock-free `PeerSnapshot` + inline `EVP_AEAD_CTX` + atomic `send_counter`
 
@@ -91,8 +91,8 @@ Run `WgInbound` (`MTU 1420`, `127.0.0.1:0`) + `Outbound` (`NativeV4`) in an isol
 
 ```bash
 export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/wireguard -B build-wireguard \
-  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico
+cmake -S . -B build-wireguard \
+  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=<path-to-kerlico>
 cmake --build build-wireguard -j8
 ctest --test-dir build-wireguard --output-on-failure --no-tests=error
 
@@ -100,14 +100,14 @@ for t in build-wireguard/tests/kerlico_wireguard_test_*; do
   leaks --atExit -- "$t"
 done
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/wireguard -B build-wireguard-asan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-wireguard-asan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer"
 cmake --build build-wireguard-asan -j8
 ctest --test-dir build-wireguard-asan --output-on-failure
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/wireguard -B build-wireguard-tsan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-wireguard-tsan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer"
 cmake --build build-wireguard-tsan -j8
 ctest --test-dir build-wireguard-tsan --output-on-failure
