@@ -188,6 +188,11 @@ std::optional<std::vector<uint8_t>> create_cookie_reply(
     uint32_t receiver_index,
     const std::array<uint8_t, 16>& last_mac1,
     const std::array<uint8_t, 16>& cookie);
+std::optional<std::vector<uint8_t>> create_cookie_reply_with_key(
+    const std::array<uint8_t, 32>& cookie_key,
+    uint32_t receiver_index,
+    const std::array<uint8_t, 16>& last_mac1,
+    const std::array<uint8_t, 16>& cookie);
 
 // Verifies and decrypts a 64-byte Type 3 CookieReply into a 16-byte cookie.
 std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
@@ -203,6 +208,11 @@ bool verify_initiation_mac1(const PublicKey& responder_public,
                             size_t init_len,
                             uint32_t* out_sender_index = nullptr,
                             std::array<uint8_t, 16>* out_mac1 = nullptr);
+bool verify_initiation_mac1_with_key(const std::array<uint8_t, 32>& m1_key,
+                                     const uint8_t* init_wire,
+                                     size_t init_len,
+                                     uint32_t* out_sender_index = nullptr,
+                                     std::array<uint8_t, 16>* out_mac1 = nullptr);
 
 struct TransportAead;
 
@@ -219,6 +229,27 @@ struct TransportKeys {
     // Securely zeroes key material and releases cached AEAD contexts.
     void cleanse();
 };
+
+class ReplayWindow;
+
+// Direct immutable AEAD fast paths (no 32B key memcmp, caller manages counter/lifetime).
+std::span<uint8_t> seal_transport_packet_direct(
+    uint32_t peer_index,
+    uint64_t counter,
+    const TransportAead& aead,
+    const uint8_t* ip_packet,
+    size_t ip_len,
+    size_t mtu,
+    uint8_t* dst,
+    size_t dst_cap);
+
+bool open_transport_packet_direct(
+    uint32_t expected_local_index,
+    const TransportAead& aead,
+    ReplayWindow& replay,
+    uint8_t* wire,
+    size_t wire_len,
+    std::span<const uint8_t>& out_plaintext);
 
 // Sliding 8128-packet anti-replay window matching Linux kernel wg & wireguard-go.
 class ReplayWindow {
