@@ -1,5 +1,6 @@
 #include "wg.hpp"
 #include "ip_stack.hpp"
+#include "kerlico/core/fast_containers.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -111,19 +112,60 @@ private:
     struct ActiveSession {
         uint32_t local_index{0};
         uint32_t peer_index{0};
-        wg::TransportKeys keys{};
-        wg::ReplayWindow replay{};
+        std::shared_ptr<wg::TransportAead> aead;
         std::chrono::steady_clock::time_point established_at{};
 
-        bool is_valid(std::chrono::steady_clock::time_point now) const {
+        alignas(64) std::atomic<uint64_t> send_counter{0};
+        alignas(64) wg::ReplayWindow replay{};
+
+        bool is_valid(std::chrono::steady_clock::time_point now) const noexcept {
             return (now - established_at) < std::chrono::seconds(wg::kRejectAfterTimeSec) &&
-                   keys.send_counter < wg::ReplayWindow::kRejectAfterMessages;
+                   send_counter.load(std::memory_order_relaxed) <
+                       wg::ReplayWindow::kRejectAfterMessages;
         }
 
-        void cleanse() {
-            keys.cleanse();
+        bool next_send_counter(uint64_t& out) noexcept {
+            uint64_t cur = send_counter.load(std::memory_order_relaxed);
+            for (;;) {
+                if (cur >= wg::ReplayWindow::kRejectAfterMessages) return false;
+                if (send_counter.compare_exchange_weak(
+                        cur, cur + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    out = cur;
+                    return true;
+                }
+            }
         }
     };
+
+    struct LandingSnapshot {
+        std::shared_ptr<ActiveSession> active;
+        std::shared_ptr<ActiveSession> previous;
+        std::shared_ptr<ActiveSession> pending_responder;
+    };
+
+    void publish_snapshot_locked() {
+        auto next = std::make_shared<LandingSnapshot>();
+        next->active = active_session_;
+        next->previous = previous_session_;
+        next->pending_responder = pending_responder_session_;
+        std::lock_guard<std::mutex> lock(snap_lock_);
+        snapshot_ = std::move(next);
+        snapshot_epoch_.fetch_add(1, std::memory_order_release);
+    }
+
+    const LandingSnapshot* refresh_rx_snapshot() {
+        const uint64_t ep = snapshot_epoch_.load(std::memory_order_acquire);
+        if (ep != rx_snap_epoch_) {
+            std::lock_guard<std::mutex> lock(snap_lock_);
+            rx_snap_ = snapshot_;
+            rx_snap_epoch_ = snapshot_epoch_.load(std::memory_order_acquire);
+        }
+        return rx_snap_.get();
+    }
+
+    static int64_t now_ns(std::chrono::steady_clock::time_point t) noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    }
 
     bool init_static_config() {
         if (config_.address.empty() || config_.port == 0) return false;
@@ -194,14 +236,13 @@ private:
         }
         {
             std::lock_guard<std::mutex> slock(session_mutex_);
-            if (active_session_) active_session_->cleanse();
-            if (previous_session_) previous_session_->cleanse();
-            if (pending_responder_session_) pending_responder_session_->cleanse();
             active_session_.reset();
             previous_session_.reset();
             pending_responder_session_.reset();
             pending_handshake_.reset();
+            publish_snapshot_locked();
         }
+        rx_snap_.reset();
         OPENSSL_cleanse(local_private_.bytes.data(), local_private_.bytes.size());
         OPENSSL_cleanse(psk_.data(), psk_.size());
         if (udp_fd_ >= 0) {
@@ -367,7 +408,7 @@ private:
     }
 
     bool session_valid_locked(std::chrono::steady_clock::time_point now) const {
-        return active_session_.has_value() && active_session_->is_valid(now);
+        return active_session_ && active_session_->is_valid(now);
     }
 
     // Builds a Type 1 Handshake Initiation (attaching MAC2 if we have a valid cookie)
@@ -390,14 +431,12 @@ private:
         return built;
     }
 
-    void promote_session_locked(ActiveSession next) {
-        if (previous_session_) {
-            previous_session_->cleanse();
-        }
+    void promote_session_locked(std::shared_ptr<ActiveSession> next) {
         if (active_session_) {
             previous_session_ = std::move(active_session_);
         }
         active_session_ = std::move(next);
+        publish_snapshot_locked();
     }
 
     bool ensure_socket_and_session(int timeout_ms) {
@@ -446,28 +485,31 @@ private:
         {
             std::lock_guard<std::mutex> slock(session_mutex_);
 
+            bool changed = false;
             // 1. Hard-expire sessions at REJECT_AFTER_TIME (180s).
             if (previous_session_ && !previous_session_->is_valid(now)) {
-                previous_session_->cleanse();
                 previous_session_.reset();
+                changed = true;
             }
             if (pending_responder_session_ && !pending_responder_session_->is_valid(now)) {
-                pending_responder_session_->cleanse();
                 pending_responder_session_.reset();
+                changed = true;
             }
             if (active_session_ && !active_session_->is_valid(now)) {
-                active_session_->cleanse();
                 active_session_.reset();
-                need_passive_keepalive_ = false;
+                need_passive_keepalive_.store(false, std::memory_order_relaxed);
+                changed = true;
             }
+            if (changed) publish_snapshot_locked();
 
             // 2. Proactive rekey when active session reaches REKEY_AFTER_TIME (120s)
             //    or REKEY_AFTER_MESSAGES, retrying every 5s up to 165s.
-            if (active_session_.has_value()) {
+            if (active_session_) {
                 auto age = now - active_session_->established_at;
                 bool needs_rekey =
                     (age >= std::chrono::seconds(wg::kRekeyAfterTimeSec)) ||
-                    (active_session_->keys.send_counter >= wg::kRekeyAfterMessages);
+                    (active_session_->send_counter.load(std::memory_order_relaxed) >=
+                     wg::kRekeyAfterMessages);
                 if (needs_rekey && age < std::chrono::seconds(wg::kRekeyMaxAgeSec)) {
                     bool should_send =
                         !pending_handshake_.has_value() ||
@@ -484,15 +526,26 @@ private:
                 // 3. Passive keepalive (KEEPALIVE_TIMEOUT = 10s, boringtun#495):
                 //    after receiving authenticated data, send an empty Type 4 keepalive
                 //    if we haven't transmitted anything back within 10s.
-                if (need_passive_keepalive_ &&
-                    (now - last_rx_data_at_) >= std::chrono::seconds(wg::kKeepaliveTimeoutSec) &&
-                    (now - last_tx_at_) >= std::chrono::seconds(wg::kKeepaliveTimeoutSec)) {
-                    if (wg::seal_transport_packet_into(active_session_->peer_index,
-                                                       active_session_->keys,
-                                                       nullptr, 0, config_.mtu,
-                                                       keepalive_wire)) {
-                        need_passive_keepalive_ = false;
-                        last_tx_at_ = now;
+                const int64_t t_now = now_ns(now);
+                constexpr int64_t kKeepaliveNs = int64_t(wg::kKeepaliveTimeoutSec) * 1'000'000'000LL;
+                if (need_passive_keepalive_.load(std::memory_order_relaxed) &&
+                    (t_now - last_rx_data_ns_.load(std::memory_order_relaxed)) >= kKeepaliveNs &&
+                    (t_now - last_tx_ns_.load(std::memory_order_relaxed)) >= kKeepaliveNs &&
+                    active_session_->aead) {
+                    uint64_t counter = 0;
+                    if (active_session_->next_send_counter(counter)) {
+                        keepalive_wire.resize(wg::kMinTransportSize);
+                        auto wire = wg::seal_transport_packet_direct(
+                            active_session_->peer_index, counter, *active_session_->aead,
+                            nullptr, 0, config_.mtu,
+                            keepalive_wire.data(), keepalive_wire.size());
+                        if (!wire.empty()) {
+                            keepalive_wire.resize(wire.size());
+                            need_passive_keepalive_.store(false, std::memory_order_relaxed);
+                            last_tx_ns_.store(t_now, std::memory_order_relaxed);
+                        } else {
+                            keepalive_wire.clear();
+                        }
                     }
                 }
             }
@@ -629,15 +682,14 @@ private:
                     has_last_sent_ = true;
                 }
 
-                ActiveSession pending;
-                pending.local_index = accepted->session.local_index;
-                pending.peer_index = accepted->session.peer_index;
-                pending.keys = std::move(accepted->session.keys);
-                pending.established_at = now;
-                if (pending_responder_session_) {
-                    pending_responder_session_->cleanse();
-                }
+                auto pending = std::make_shared<ActiveSession>();
+                pending->local_index = accepted->session.local_index;
+                pending->peer_index = accepted->session.peer_index;
+                pending->aead = std::move(accepted->session.keys.aead);
+                pending->established_at = now;
+                accepted->session.keys.cleanse();
                 pending_responder_session_ = std::move(pending);
+                publish_snapshot_locked();
                 resp_wire = std::move(accepted->response_wire);
             }
             if (!resp_wire.empty() && udp_fd_ >= 0) {
@@ -656,20 +708,33 @@ private:
                 auto completed = wg::complete_handshake(*pending_handshake_, data, len);
                 if (!completed.has_value()) return;
 
-                ActiveSession next;
-                next.local_index = completed->local_index;
-                next.peer_index = completed->peer_index;
-                next.keys = std::move(completed->keys);
-                next.established_at = now;
+                auto next = std::make_shared<ActiveSession>();
+                next->local_index = completed->local_index;
+                next->peer_index = completed->peer_index;
+                next->aead = std::move(completed->keys.aead);
+                next->established_at = now;
+                completed->keys.cleanse();
 
                 // Immediately confirm session to responder with an empty Type 4 keepalive.
-                has_keepalive = wg::seal_transport_packet_into(
-                    next.peer_index, next.keys, nullptr, 0, config_.mtu, keepalive);
+                uint64_t counter = 0;
+                if (next->aead && next->next_send_counter(counter)) {
+                    keepalive.resize(wg::kMinTransportSize);
+                    auto wire = wg::seal_transport_packet_direct(
+                        next->peer_index, counter, *next->aead,
+                        nullptr, 0, config_.mtu,
+                        keepalive.data(), keepalive.size());
+                    if (!wire.empty()) {
+                        keepalive.resize(wire.size());
+                        has_keepalive = true;
+                    } else {
+                        keepalive.clear();
+                    }
+                }
                 promote_session_locked(std::move(next));
                 pending_handshake_.reset();
                 if (has_keepalive) {
-                    need_passive_keepalive_ = false;
-                    last_tx_at_ = now;
+                    need_passive_keepalive_.store(false, std::memory_order_relaxed);
+                    last_tx_ns_.store(now_ns(now), std::memory_order_relaxed);
                 }
             }
             if (has_keepalive && udp_fd_ >= 0) {
@@ -695,44 +760,46 @@ private:
         }
 
         if (type == 4 && len >= wg::kMinTransportSize) {
-            uint32_t receiver_idx = uint32_t(data[4]) | (uint32_t(data[5]) << 8) |
-                                    (uint32_t(data[6]) << 16) | (uint32_t(data[7]) << 24);
+            uint32_t receiver_idx = 0;
+            std::memcpy(&receiver_idx, data + 4, 4);
+            const LandingSnapshot* snap = refresh_rx_snapshot();
+            if (!snap) return;
+
             std::span<const uint8_t> rx_plain_buf;
+            bool opened = false;
+            bool is_pending_match = false;
+            ActiveSession* matched = nullptr;
+            if (snap->active && snap->active->local_index == receiver_idx &&
+                snap->active->is_valid(now) && snap->active->aead) {
+                matched = snap->active.get();
+            } else if (snap->previous && snap->previous->local_index == receiver_idx &&
+                       snap->previous->is_valid(now) && snap->previous->aead) {
+                matched = snap->previous.get();
+            } else if (snap->pending_responder &&
+                       snap->pending_responder->local_index == receiver_idx &&
+                       snap->pending_responder->is_valid(now) && snap->pending_responder->aead) {
+                matched = snap->pending_responder.get();
+                is_pending_match = true;
+            }
+            if (!matched) return;
+            opened = wg::open_transport_packet_direct(
+                matched->local_index, *matched->aead, matched->replay,
+                data, len, rx_plain_buf);
+            if (!opened) return;
+
             bool promoted = false;
-            {
+            if (is_pending_match) {
                 std::lock_guard<std::mutex> slock(session_mutex_);
-                bool opened = false;
-                if (active_session_ && active_session_->local_index == receiver_idx &&
-                    active_session_->is_valid(now)) {
-                    opened = wg::open_transport_packet(active_session_->local_index,
-                                                       active_session_->keys,
-                                                       active_session_->replay,
-                                                       data, len, rx_plain_buf);
-                } else if (previous_session_ && previous_session_->local_index == receiver_idx &&
-                           previous_session_->is_valid(now)) {
-                    opened = wg::open_transport_packet(previous_session_->local_index,
-                                                       previous_session_->keys,
-                                                       previous_session_->replay,
-                                                       data, len, rx_plain_buf);
-                } else if (pending_responder_session_ &&
-                           pending_responder_session_->local_index == receiver_idx &&
-                           pending_responder_session_->is_valid(now)) {
-                    opened = wg::open_transport_packet(pending_responder_session_->local_index,
-                                                       pending_responder_session_->keys,
-                                                       pending_responder_session_->replay,
-                                                       data, len, rx_plain_buf);
-                    if (opened) {
-                        auto confirmed = std::move(*pending_responder_session_);
-                        pending_responder_session_.reset();
-                        promote_session_locked(std::move(confirmed));
-                        promoted = true;
-                    }
+                if (pending_responder_session_.get() == matched) {
+                    auto confirmed = std::move(pending_responder_session_);
+                    pending_responder_session_.reset();
+                    promote_session_locked(std::move(confirmed));
+                    promoted = true;
                 }
-                if (!opened) return;
-                if (!rx_plain_buf.empty()) {
-                    need_passive_keepalive_ = true;
-                    last_rx_data_at_ = now;
-                }
+            }
+            if (!rx_plain_buf.empty()) {
+                need_passive_keepalive_.store(true, std::memory_order_relaxed);
+                last_rx_data_ns_.store(now_ns(now), std::memory_order_relaxed);
             }
             if (promoted) {
                 handshake_cv_.notify_all();
@@ -746,25 +813,28 @@ private:
 
     void send_ip_packet(const std::vector<uint8_t>& ip_pkt) {
         if (stopping_.load(std::memory_order_relaxed) || udp_fd_ < 0) return;
-        static thread_local std::vector<uint8_t> storage;
+        static thread_local AlignedRawBuf storage;
         if (storage.capacity() < 2048) {
-            storage.reserve(2048);
+            storage.ensure_capacity(2048);
+        }
+        std::shared_ptr<ActiveSession> sess;
+        {
+            std::lock_guard<std::mutex> lock(snap_lock_);
+            if (snapshot_) sess = snapshot_->active;
         }
         const auto now = std::chrono::steady_clock::now();
-        std::span<uint8_t> wire;
-        {
-            std::lock_guard<std::mutex> slock(session_mutex_);
-            if (!active_session_.has_value() || !active_session_->is_valid(now)) return;
-            wire = wg::seal_transport_packet_view(active_session_->peer_index,
-                                                active_session_->keys,
-                                                ip_pkt.data(), ip_pkt.size(),
-                                                config_.mtu, storage);
-            if (!wire.empty()) {
-                need_passive_keepalive_ = false;
-                last_tx_at_ = now;
-            }
-        }
+        if (!sess || !sess->is_valid(now) || !sess->aead) return;
+        uint64_t counter = 0;
+        if (!sess->next_send_counter(counter)) return;
+        const size_t needed = wg::kTransportHeaderSize + ip_pkt.size() + 16 + wg::kTagSize;
+        if (storage.capacity() < needed) storage.ensure_capacity(needed);
+        auto wire = wg::seal_transport_packet_direct(
+            sess->peer_index, counter, *sess->aead,
+            ip_pkt.data(), ip_pkt.size(), config_.mtu,
+            storage.data(), storage.capacity());
         if (!wire.empty() && udp_fd_ >= 0) {
+            need_passive_keepalive_.store(false, std::memory_order_relaxed);
+            last_tx_ns_.store(now_ns(now), std::memory_order_relaxed);
             apply_reserved_out(wire);
             (void)::send(udp_fd_, wire.data(), wire.size(), 0);
         }
@@ -795,9 +865,15 @@ private:
     std::optional<wg::InitiatorHandshake> pending_handshake_;
     std::chrono::steady_clock::time_point last_rekey_attempt_at_{};
 
-    std::optional<ActiveSession> active_session_;
-    std::optional<ActiveSession> previous_session_;
-    std::optional<ActiveSession> pending_responder_session_;
+    std::shared_ptr<ActiveSession> active_session_;
+    std::shared_ptr<ActiveSession> previous_session_;
+    std::shared_ptr<ActiveSession> pending_responder_session_;
+
+    std::mutex snap_lock_;
+    std::shared_ptr<const LandingSnapshot> snapshot_;
+    std::atomic<uint64_t> snapshot_epoch_{1};
+    uint64_t rx_snap_epoch_{0};
+    std::shared_ptr<const LandingSnapshot> rx_snap_;
 
     std::optional<std::array<uint8_t, 12>> peer_last_tai64n_;
     bool has_responder_hs_time_{false};
@@ -809,9 +885,9 @@ private:
     std::optional<std::array<uint8_t, 16>> cookie_;
     std::chrono::steady_clock::time_point cookie_received_at_{};
 
-    bool need_passive_keepalive_{false};
-    std::chrono::steady_clock::time_point last_rx_data_at_{};
-    std::chrono::steady_clock::time_point last_tx_at_{};
+    std::atomic<bool> need_passive_keepalive_{false};
+    std::atomic<int64_t> last_rx_data_ns_{0};
+    std::atomic<int64_t> last_tx_ns_{0};
 };
 
 }  // namespace

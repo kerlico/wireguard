@@ -798,13 +798,13 @@ void ReplayWindow::mark_accepted(uint64_t counter) {
     if (counter >= next_) {
         uint64_t old_word = (next_ > 0 ? (next_ - 1) : 0) / kWordBits;
         uint64_t new_word = counter / kWordBits;
-        if (next_ == 0) {
-            bitmap_.fill(0);
-        } else if (new_word - old_word >= kWords) {
-            bitmap_.fill(0);
-        } else {
-            for (uint64_t w = old_word + 1; w <= new_word; ++w) {
-                bitmap_[static_cast<size_t>(w % kWords)] = 0;
+        if (next_ > 0) {
+            if (new_word - old_word >= kWords) {
+                bitmap_.fill(0);
+            } else {
+                for (uint64_t w = old_word + 1; w <= new_word; ++w) {
+                    bitmap_[static_cast<size_t>(w % kWords)] = 0;
+                }
             }
         }
         next_ = counter + 1;
@@ -1083,6 +1083,90 @@ std::optional<ResponderAccepted> respond_handshake(
 
 // -------------------------------------------------- Transport Data (4) ---
 
+std::span<uint8_t> seal_transport_packet_direct(
+    uint32_t peer_index,
+    uint64_t counter,
+    const TransportAead& aead,
+    const uint8_t* ip_packet,
+    size_t ip_len,
+    size_t mtu,
+    uint8_t* dst,
+    size_t dst_cap) {
+    if (ip_len > 65'472 || (ip_len > 0 && (!ip_packet || ip_len > mtu))) return {};
+    if (counter >= ReplayWindow::kRejectAfterMessages) return {};
+
+    size_t padded_len = 0;
+    if (ip_len > 0) {
+        size_t rem = ip_len & 15u;
+        padded_len = (rem == 0) ? ip_len : (ip_len + (16u - rem));
+        if (padded_len > mtu && mtu >= ip_len) {
+            padded_len = mtu;
+        }
+    }
+
+    const size_t total_len = kTransportHeaderSize + padded_len + kTagSize;
+    if (dst_cap < total_len) return {};
+
+    dst[0] = 4;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = 0;
+    std::memcpy(dst + 4, &peer_index, 4);
+    std::memcpy(dst + 8, &counter, 8);
+
+    uint8_t* body = dst + kTransportHeaderSize;
+    if (padded_len > ip_len) {
+        std::memcpy(body, ip_packet, ip_len);
+        std::memset(body + ip_len, 0, padded_len - ip_len);
+        ip_packet = body;
+    }
+
+    uint8_t nonce[12] = {0};
+    std::memcpy(nonce + 4, dst + 8, 8);
+
+    const CRYPTO_IOVEC payload{body, ip_packet, padded_len};
+    size_t tag_len = 0;
+    if (EVP_AEAD_CTX_sealv(&aead.send_ctx, &payload, 1,
+                           body + padded_len, &tag_len, kTagSize,
+                           nonce, sizeof(nonce), nullptr, 0) != 1 || tag_len != kTagSize) {
+        return {};
+    }
+    return {dst, total_len};
+}
+
+bool open_transport_packet_direct(
+    uint32_t expected_local_index,
+    const TransportAead& aead,
+    ReplayWindow& replay,
+    uint8_t* wire,
+    size_t wire_len,
+    std::span<const uint8_t>& out_plaintext) {
+    out_plaintext = {};
+    if (wire == nullptr || wire_len < kMinTransportSize) return false;
+    if (wire[0] != 4 || wire[1] != 0 || wire[2] != 0 || wire[3] != 0) return false;
+
+    uint32_t receiver_idx = 0;
+    std::memcpy(&receiver_idx, wire + 4, 4);
+    if (receiver_idx != expected_local_index) return false;
+
+    uint64_t counter = 0;
+    std::memcpy(&counter, wire + 8, 8);
+    if (!replay.will_accept(counter)) return false;
+
+    const size_t pt_len = wire_len - kTransportHeaderSize - kTagSize;
+    uint8_t* body = wire + kTransportHeaderSize;
+    uint8_t nonce[12] = {0};
+    std::memcpy(nonce + 4, wire + 8, 8);
+    const CRYPTO_IOVEC payload{body, body, pt_len};
+    if (EVP_AEAD_CTX_openv_detached(&aead.recv_ctx, &payload, 1, nonce, sizeof(nonce),
+                                    body + pt_len, kTagSize, nullptr, 0) != 1) {
+        return false;
+    }
+    out_plaintext = {body, pt_len};
+    replay.mark_accepted(counter);
+    return true;
+}
+
 std::span<uint8_t> seal_transport_packet_view(
     uint32_t peer_index,
     TransportKeys& keys,
@@ -1108,40 +1192,9 @@ std::span<uint8_t> seal_transport_packet_view(
     const uint64_t counter = keys.send_counter++;
     const size_t total_len = kTransportHeaderSize + padded_len + kTagSize;
     if (storage.size() < total_len) storage.resize(total_len);
-    uint8_t* dst = storage.data();
-
-    dst[0] = 4;
-    dst[1] = 0;
-    dst[2] = 0;
-    dst[3] = 0;
-    dst[4] = static_cast<uint8_t>(peer_index & 0xFFu);
-    dst[5] = static_cast<uint8_t>((peer_index >> 8) & 0xFFu);
-    dst[6] = static_cast<uint8_t>((peer_index >> 16) & 0xFFu);
-    dst[7] = static_cast<uint8_t>((peer_index >> 24) & 0xFFu);
-    for (int i = 0; i < 8; ++i) {
-        dst[8 + i] = static_cast<uint8_t>((counter >> (i * 8)) & 0xFFu);
-    }
-
-    uint8_t* body = dst + kTransportHeaderSize;
-    // Full-MTU packets and aligned payloads seal directly from the stack.
-    // Stage only packets that need a contiguous zero padding suffix.
-    if (padded_len > ip_len) {
-        std::memcpy(body, ip_packet, ip_len);
-        std::memset(body + ip_len, 0, padded_len - ip_len);
-        ip_packet = body;
-    }
-
-    uint8_t nonce[12] = {0};
-    std::memcpy(nonce + 4, dst + 8, 8);
-
-    const CRYPTO_IOVEC payload{body, ip_packet, padded_len};
-    size_t tag_len = 0;
-    if (EVP_AEAD_CTX_sealv(&keys.aead->send_ctx, &payload, 1,
-                           body + padded_len, &tag_len, kTagSize,
-                           nonce, sizeof(nonce), nullptr, 0) != 1 || tag_len != kTagSize) {
-        return {};
-    }
-    return {dst, total_len};
+    return seal_transport_packet_direct(peer_index, counter, *keys.aead,
+                                        ip_packet, ip_len, mtu,
+                                        storage.data(), storage.size());
 }
 
 bool seal_transport_packet_into(

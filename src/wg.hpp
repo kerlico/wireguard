@@ -220,6 +220,27 @@ struct TransportKeys {
     void cleanse();
 };
 
+class ReplayWindow;
+
+// Direct immutable AEAD fast paths (no 32B key memcmp, caller manages counter/lifetime).
+std::span<uint8_t> seal_transport_packet_direct(
+    uint32_t peer_index,
+    uint64_t counter,
+    const TransportAead& aead,
+    const uint8_t* ip_packet,
+    size_t ip_len,
+    size_t mtu,
+    uint8_t* dst,
+    size_t dst_cap);
+
+bool open_transport_packet_direct(
+    uint32_t expected_local_index,
+    const TransportAead& aead,
+    ReplayWindow& replay,
+    uint8_t* wire,
+    size_t wire_len,
+    std::span<const uint8_t>& out_plaintext);
+
 // Sliding 8128-packet anti-replay window matching Linux kernel wg & wireguard-go.
 class ReplayWindow {
 public:
