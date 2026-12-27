@@ -83,25 +83,29 @@ stateDiagram-v2
 
 ## 6. Data plane
 
-Each tunnel has a single receive loop. Linux drains up to four batches of 16 datagrams with `recvmmsg`. Other platforms drain at most 64 datagrams with `recvfrom` per poll. Inbound and landing use the same transport functions.
+Each tunnel runs a single `1 MiB`-stack `CompactThread` receive loop with `4 MiB` UDP socket buffers (falling back through `2 MiB`, `1 MiB`, `512 KiB`) and dynamic `::poll` timeouts: `25 ms` while `UserSpaceStack` has active flows, the exact remaining deadline until earliest session zeroization (clamped to `[1, 60000] ms`, or `250 ms` on landing) while sessions exist, and `-1` (zero idle syscalls/s) when completely idle.
+
+Linux drains up to `64` datagrams per wakeup with `recvmmsg(..., MSG_DONTWAIT)` into an `AlignedRawBuf` and coalesces synchronous RX-wave replies into a `TxBatch` (`sendmmsg(32)`). Other platforms drain up to `64` datagrams with `recvfrom` into an MTU-sized `AlignedRawBuf`, looping straight into the next wave when full before calling `::poll`, and send directly via `sendto` using a compact 28-byte `SockAddr` union without per-wave `TxBatch` page overhead. `steady_clock::now()` is hoisted once per RX wave.
 
 ```mermaid
 flowchart LR
-    RX["UDP receive slot"] --> CHECK["Check index, key lifetime and replay window"]
-    CHECK --> OPEN["Authenticate and decrypt in place"]
-    OPEN -->|"success only"| ACCEPT["Advance replay window and confirm session"]
-    ACCEPT -->|"nonempty"| TRIM["Trim IP padding and enforce inbound source policy"]
-    TRIM --> STACK["User-space IP stack"]
-    STACK --> PAD{"Padding needed?"}
-    PAD -->|"yes"| COPY["Copy IP packet and append zeros"]
-    COPY --> SEAL["Seal into the wire buffer"]
-    PAD -->|"no"| SEAL
-    SEAL --> TX["Send the initialized prefix"]
+    RX["CompactThread RX loop<br/>4 MiB buffers + dynamic -1 poll"] --> SNAP["PeerSnapshot (FlatHashMap + 2-slot MRU)<br/>lock-free RX / leaf-lock TX"]
+    SNAP --> OPEN["open_transport_packet_direct<br/>unlocked AEAD + alignas(64) ReplayWindow"]
+    OPEN -->|"success only"| ROAM["AtomicEndpoint seq-lock + rx_cached_ep<br/>update only if changed"]
+    ROAM -->|"nonempty"| TRIM["Trim IP length + exact /32 fast path"]
+    TRIM --> STACK["User-space IP stack<br/>native fd adoption"]
+    STACK -->|"atomic send_counter"| SEAL["seal_transport_packet_direct<br/>2-IOV sealv (>128 B) / contiguous (<=128 B)"]
+    SEAL --> TX["Linux: sendmmsg(32) / BSD: sendto"]
 ```
 
-`EVP_AEAD_CTX_openv_detached` overwrites only the ciphertext region. A successful open lends a read-only span into the datagram. A failed open exposes no plaintext and cannot move the replay window or roaming endpoint. The SDK trims the span to the IPv4 or IPv6 length. The inbound checks the source against the peer's allowed CIDRs before calling the stack. The stack consumes the packet synchronously before the next receive reuses its slot. Inner TCP and UDP flows become ordinary `Handoff` objects. ICMPv4 Echo is answered inline.
+Control mutations, handshake state, session promotion, expiry, and snapshot publication hold `peers_mutex_`. Handshake initiations validate precomputed `server_mac1_key_` (and `server_cookie_key_` under load) before running X25519 DH, execute `respond_handshake` outside `peers_mutex_` using stack AEAD buffers, and re-verify revocation, the 20 ms per-peer rate limit, and monotonic TAI64N timestamps before installing the pending session.
 
-`EVP_AEAD_CTX_sealv` reads a full-MTU or already aligned IP packet directly from the stack's buffer. When padding is needed, the sender stages the packet and its zero suffix together and seals in place. Each sending thread keeps its vector at the largest size used. A wire packet is at most 65,504 bytes. Only the returned span reaches `send` or `sendto`, including when a short packet follows a long one. The landing applies reserved bytes to that same span.
+Steady-state Type 4 RX and TX never acquire `peers_mutex_`:
+
+- `PeerSnapshot` (`FlatHashMap` by receiver index and peer ID) keeps referenced `PeerEntry` and `PeerSession` objects alive while readers hold a snapshot; the RX thread caches `rx_snap_` plus a 2-slot receiver-index MRU and a 1-slot TX `peer_id` MRU refreshed only when `snapshot_epoch_` advances.
+- Each `PeerSession` (and landing `ActiveSession`) embeds immutable BoringSSL `TransportAead` contexts without per-packet 32-byte key comparisons and separates `alignas(64) std::atomic<uint64_t> send_counter` (CAS cutoff at `kRejectAfterMessages`) from `alignas(64) ReplayWindow`.
+- `EVP_AEAD_CTX_openv_detached` overwrites only the ciphertext region in place and advances the replay window or roaming `AtomicEndpoint` only after authentication succeeds. Exact single-`/32` IPv4 policies use a direct 4-byte comparison before calling `stack_->receive_ip_packet`.
+- `seal_transport_packet_direct` uses 2-`CRYPTO_IOVEC` `EVP_AEAD_CTX_sealv` for padded packets larger than `128 B` and a contiguous copy-and-zero fast path for small packets (`<= 128 B`, e.g. TCP ACKs). Flow handoff spawns transient `1 MiB` `CompactThread` workers via `CompactWorkerReaper` and skips `finish_downlink()` after native socket adoption.
 
 ## 7. Configuration
 
