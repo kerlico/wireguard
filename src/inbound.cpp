@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -79,6 +80,11 @@ std::array<uint8_t, 16> cookie_for_sockaddr(const std::array<uint8_t, 32>& secre
                                        ntohs(sin6->sin6_port));
     }
     return {};
+}
+
+bool cidrs_overlap(const wg::stack::IpCidr& a, const wg::stack::IpCidr& b) noexcept {
+    if (a.network.family != b.network.family || !a.network.valid()) return false;
+    return a.contains(b.network) || b.contains(a.network);
 }
 
 }  // namespace
@@ -220,7 +226,6 @@ struct WgInbound::Impl {
         std::string email;
         wg::PublicKey public_key{};
         std::array<uint8_t, 32> psk{};
-        bool enforce_allowed_ips{false};
         bool has_fast_v4_exact{false};
         uint32_t fast_v4_exact_bits{0};
         std::vector<wg::stack::IpCidr> allowed_cidrs;
@@ -601,16 +606,21 @@ struct WgInbound::Impl {
         socklen_t bind_len = 0;
         int family = 0;
 
+        std::string bind_host = address;
+        if (bind_host.size() >= 2 && bind_host.front() == '[' && bind_host.back() == ']') {
+            bind_host = bind_host.substr(1, bind_host.size() - 2);
+        }
+
         in_addr v4{};
         in6_addr v6{};
-        if (::inet_pton(AF_INET, address.c_str(), &v4) == 1) {
+        if (::inet_pton(AF_INET, bind_host.c_str(), &v4) == 1) {
             family = AF_INET;
             auto* sin = reinterpret_cast<sockaddr_in*>(&bind_ss);
             sin->sin_family = AF_INET;
             sin->sin_addr = v4;
             sin->sin_port = htons(port);
             bind_len = sizeof(sockaddr_in);
-        } else if (::inet_pton(AF_INET6, address.c_str(), &v6) == 1) {
+        } else if (::inet_pton(AF_INET6, bind_host.c_str(), &v6) == 1) {
             family = AF_INET6;
             auto* sin6 = reinterpret_cast<sockaddr_in6*>(&bind_ss);
             sin6->sin6_family = AF_INET6;
@@ -682,7 +692,9 @@ struct WgInbound::Impl {
         for (const auto& cidr_str : account.allowed_ips) {
             auto parsed = wg::stack::IpCidr::parse(cidr_str);
             if (!parsed.has_value()) return false;
-            cidrs.push_back(*parsed);
+            if (std::find(cidrs.begin(), cidrs.end(), *parsed) == cidrs.end()) {
+                cidrs.push_back(*parsed);
+            }
         }
 
         std::lock_guard<std::mutex> lock(peers_mutex_);
@@ -693,12 +705,12 @@ struct WgInbound::Impl {
         if (peers_by_email_.find(account.email) != peers_by_email_.end()) return false;
         if (peers_by_pubkey_.find(pub) != peers_by_pubkey_.end()) return false;
 
-        // Disallow duplicate AllowedIPs prefix across different peers.
+        // Disallow overlapping AllowedIPs subnets across distinct peers.
         for (const auto& [existing_email, existing_peer] : peers_by_email_) {
             (void)existing_email;
             for (const auto& ec : existing_peer->allowed_cidrs) {
                 for (const auto& nc : cidrs) {
-                    if (ec == nc) return false;
+                    if (cidrs_overlap(ec, nc)) return false;
                 }
             }
         }
@@ -708,7 +720,6 @@ struct WgInbound::Impl {
         entry->email = account.email;
         entry->public_key = pub;
         entry->psk = psk;
-        entry->enforce_allowed_ips = !cidrs.empty();
         if (cidrs.size() == 1 && cidrs[0].network.is_v4() && cidrs[0].prefix == 32) {
             entry->has_fast_v4_exact = true;
             std::memcpy(&entry->fast_v4_exact_bits, cidrs[0].network.bytes.data(), 4);
@@ -1153,22 +1164,21 @@ struct WgInbound::Impl {
         if (!wg::stack::trim_and_extract_ips(rx_plain_buf, src_ip, dst_ip)) {
             return;
         }
-        if (peer->enforce_allowed_ips) {
-            if (peer->has_fast_v4_exact) {
-                if (!src_ip.is_v4() ||
-                    std::memcmp(src_ip.bytes.data(), &peer->fast_v4_exact_bits, 4) != 0) {
-                    return;
-                }
-            } else {
-                bool matched = false;
-                for (const auto& cidr : peer->allowed_cidrs) {
-                    if (cidr.contains(src_ip)) {
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) return;
+        // Always enforce cryptokey routing; an empty allowed_cidrs list fails closed.
+        if (peer->has_fast_v4_exact) {
+            if (!src_ip.is_v4() ||
+                std::memcmp(src_ip.bytes.data(), &peer->fast_v4_exact_bits, 4) != 0) {
+                return;
             }
+        } else {
+            bool matched = false;
+            for (const auto& cidr : peer->allowed_cidrs) {
+                if (cidr.contains(src_ip)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return;
         }
         stack_->receive_ip_packet(peer->peer_id, rx_plain_buf.data(), rx_plain_buf.size());
     }

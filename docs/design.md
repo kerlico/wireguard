@@ -104,8 +104,9 @@ Steady-state Type 4 RX and TX never acquire `peers_mutex_`:
 
 - `PeerSnapshot` (`FlatHashMap` by receiver index and peer ID) keeps referenced `PeerEntry` and `PeerSession` objects alive while readers hold a snapshot; the RX thread caches `rx_snap_` plus a 2-slot receiver-index MRU and a 1-slot TX `peer_id` MRU refreshed only when `snapshot_epoch_` advances.
 - Each `PeerSession` (and landing `ActiveSession`) embeds immutable BoringSSL `TransportAead` contexts without per-packet 32-byte key comparisons and separates `alignas(64) std::atomic<uint64_t> send_counter` (CAS cutoff at `kRejectAfterMessages`) from `alignas(64) ReplayWindow`.
-- `EVP_AEAD_CTX_openv_detached` overwrites only the ciphertext region in place and advances the replay window or roaming `AtomicEndpoint` only after authentication succeeds. Exact single-`/32` IPv4 policies use a direct 4-byte comparison before calling `stack_->receive_ip_packet`.
+- `EVP_AEAD_CTX_openv_detached` overwrites only the ciphertext region in place and advances the replay window or roaming `AtomicEndpoint` only after authentication succeeds. Cryptokey routing always enforces per-peer `allowedIPs` (an empty list matches zero inner IPs and fails closed); exact single-`/32` IPv4 policies use a direct 4-byte comparison before calling `stack_->receive_ip_packet`.
 - `seal_transport_packet_direct` uses 2-`CRYPTO_IOVEC` `EVP_AEAD_CTX_sealv` for padded packets larger than `128 B` and a contiguous copy-and-zero fast path for small packets (`<= 128 B`, e.g. TCP ACKs). Flow handoff spawns transient `1 MiB` `CompactThread` workers via `CompactWorkerReaper` and skips `finish_downlink()` after native socket adoption.
+- `WgLandingTunnel` resolves endpoint hostnames outside `handshake_mutex_` and `session_mutex_`, opens unconnected IPv4 (`AF_INET`) and IPv6 (`AF_INET6`) outer UDP sockets on demand with candidate failover, proactively rekeys active flows at `REKEY_AFTER_TIME` (`120 s`), stages outbound packets to trigger on-demand re-handshakes after `REJECT_AFTER_TIME` (`180 s`) expiry, and cleanses `pending_handshake_` after `REKEY_ATTEMPT_TIME` (`90 s`) or dial timeout.
 
 ## 7. Configuration
 
@@ -116,7 +117,7 @@ Inbound `settings` (`src/module.cpp`):
 | `privateKey` | string | required | `secretKey` | base64 |
 | `mtu` | number | `1420` | | |
 
-Per-user (peer) fields: `email`, `publicKey`, `presharedKey` (alias `psk`), `allowedIPs` (alias `allowedIps`, list).
+Per-user (peer) fields: `email`, `publicKey`, `presharedKey` (alias `psk`), `allowedIPs` (alias `allowedIps`, list of disjoint CIDRs across peers; an empty list denies all inner IP packets).
 
 Landing `settings`:
 
@@ -132,7 +133,8 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Handshake replay is stopped by the TAI64N timestamp monotonicity check plus the per-peer replay window.
+- Handshake replay is stopped by the TAI64N timestamp monotonicity check plus the per-peer replay window. `tai64n_now()` uses 1-nanosecond resolution and bounds sub-tick monotonic increments to at most `2 ms` ahead of wall-clock time so tight handshake bursts cannot push timestamps into the future and lock out a restarted client.
+- Per-peer `allowedIPs` subnets are validated to be pairwise disjoint across peers, and cryptokey routing fails closed when `allowedIPs` is empty.
 - An unknown peer's initiation is dropped without any response (the standard behavior).
 - Private keys, preshared keys and peer public keys never appear in logs, the API or error messages.
 
@@ -140,8 +142,8 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `wg` | BLAKE2s RFC 7693 vectors, HMAC, KDF, AEAD, key parsing, TAI64N, message roundtrips, in-place authentication and replay rejection, transport padding and exact send lengths |
-| `wg_inbound` | inbound ↔ landing: multi-chunk TCP across MTU, domain targets via DNS, UDP datagrams, dial failure → inner TCP RST and ACK, ICMPv4 Echo, roaming and source CIDR checks, unauthorized peer rejection and `remove_user` revocation, IPv6 carrier + inner IPv6 |
+| `wg` | BLAKE2s RFC 7693 vectors, HMAC, KDF, AEAD, key parsing, TAI64N nanosecond monotonicity and wall-clock bound, message roundtrips, in-place authentication and replay rejection, transport padding and exact send lengths |
+| `wg_inbound` | inbound ↔ landing: multi-chunk TCP across MTU, domain targets via DNS, UDP datagrams, dial failure → inner TCP RST and ACK, ICMPv4 Echo, roaming and source CIDR checks (empty `allowedIPs` fail-closed and overlapping subnet rejection), unauthorized peer rejection and `remove_user` revocation, IPv6 carrier + dual-stack DNS failover + inner IPv6, proactive rekeying and post-expiry on-demand re-handshake |
 
 ## 10. Performance
 

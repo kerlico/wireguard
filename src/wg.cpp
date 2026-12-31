@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 namespace kerlico::wg {
 
@@ -471,42 +472,52 @@ bool aead_open(const std::array<uint8_t, 32>& key, const uint8_t* ciphertext,
 
 std::array<uint8_t, 12> tai64n_now() {
     static std::mutex ts_mutex;
-    static std::array<uint8_t, 12> last_stamp{};
-    constexpr uint32_t kWhitenStep = 1u << 24;
-    constexpr uint32_t kWhitenMask = ~(kWhitenStep - 1u);
+    static uint64_t last_total_ns = 0;
+    static uint64_t max_wall_ns = 0;
+    // Cap sub-tick monotonic increments to at most 2 ms ahead of observed
+    // wall-clock time so tight handshake bursts never push TAI64N into the
+    // future and lock out a restarted client.
+    constexpr uint64_t kMaxLeadNs = 2'000'000ULL;
 
-    auto now = std::chrono::system_clock::now();
-    auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        now.time_since_epoch())
-                        .count();
-    if (total_ns < 0) total_ns = 0;
-    uint64_t seconds = static_cast<uint64_t>(total_ns / 1'000'000'000LL);
-    // WireGuard whitepaper §5.4.2: whiten nanoseconds to ~16.7ms granularity.
-    uint32_t nanos = static_cast<uint32_t>(total_ns % 1'000'000'000LL) & kWhitenMask;
+    uint64_t chosen_ns = 0;
+    for (;;) {
+        auto now = std::chrono::system_clock::now();
+        auto raw_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          now.time_since_epoch())
+                          .count();
+        uint64_t wall_ns = (raw_ns > 0) ? static_cast<uint64_t>(raw_ns) : 0ULL;
 
-    std::array<uint8_t, 12> out{};
+        uint64_t wait_ns = 0;
+        {
+            std::lock_guard<std::mutex> lock(ts_mutex);
+            if (wall_ns > max_wall_ns) {
+                max_wall_ns = wall_ns;
+            }
+            if (wall_ns > last_total_ns) {
+                chosen_ns = wall_ns;
+                last_total_ns = chosen_ns;
+                break;
+            }
+            uint64_t candidate = last_total_ns + 1;
+            if (candidate <= max_wall_ns + kMaxLeadNs) {
+                chosen_ns = candidate;
+                last_total_ns = chosen_ns;
+                break;
+            }
+            wait_ns = candidate - (max_wall_ns + kMaxLeadNs);
+        }
+        std::this_thread::sleep_for(
+            std::chrono::nanoseconds(std::min<uint64_t>(wait_ns, kMaxLeadNs)));
+    }
+
+    uint64_t seconds = chosen_ns / 1'000'000'000ULL;
+    uint32_t nanos = static_cast<uint32_t>(chosen_ns % 1'000'000'000ULL);
     // TAI64 base offset (2^62 + 10 leap-second convention matching wireguard-go).
     uint64_t stamp = seconds + 0x400000000000000aULL;
-    for (int i = 0; i < 8; ++i) out[i] = uint8_t(stamp >> (56 - i * 8));
-    for (int i = 0; i < 4; ++i) out[8 + i] = uint8_t(nanos >> (24 - i * 8));
 
-    std::lock_guard<std::mutex> lock(ts_mutex);
-    if (std::memcmp(out.data(), last_stamp.data(), 12) <= 0) {
-        out = last_stamp;
-        // Increment by one whitened tick (~16.7ms) to preserve whitening & monotonicity.
-        uint32_t n = (uint32_t(out[8]) << 24) | (uint32_t(out[9]) << 16) |
-                     (uint32_t(out[10]) << 8) | uint32_t(out[11]);
-        uint64_t s = 0;
-        for (int i = 0; i < 8; ++i) s = (s << 8) | out[i];
-        n = (n & kWhitenMask) + kWhitenStep;
-        if (n >= 1'000'000'000u) {
-            n = 0;
-            s += 1;
-        }
-        for (int i = 0; i < 8; ++i) out[i] = uint8_t(s >> (56 - i * 8));
-        for (int i = 0; i < 4; ++i) out[8 + i] = uint8_t(n >> (24 - i * 8));
-    }
-    last_stamp = out;
+    std::array<uint8_t, 12> out{};
+    for (int i = 0; i < 8; ++i) out[i] = static_cast<uint8_t>(stamp >> (56 - i * 8));
+    for (int i = 0; i < 4; ++i) out[8 + i] = static_cast<uint8_t>(nanos >> (24 - i * 8));
     return out;
 }
 

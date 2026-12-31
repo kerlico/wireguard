@@ -140,6 +140,7 @@ constexpr uint32_t kRekeyAfterTimeSec = 120;
 constexpr uint32_t kRejectAfterTimeSec = 180;
 constexpr uint32_t kZeroizeAfterTimeSec = kRejectAfterTimeSec * 3;  // 540s
 constexpr uint32_t kRekeyTimeoutSec = 5;
+constexpr uint32_t kRekeyAttemptTimeSec = 90;
 constexpr uint32_t kRekeyMaxAgeSec = 165;
 constexpr uint32_t kKeepaliveTimeoutSec = 10;
 constexpr uint32_t kCookieLifetimeSec = 120;
@@ -413,6 +414,10 @@ struct WgLandingConfig {
     uint16_t mtu{1420};
     std::array<uint8_t, 3> reserved{0, 0, 0}; // Cloudflare WARP reserved bytes if set
     std::shared_ptr<DnsResolver> dns;
+    uint32_t rekey_after_sec{wg::kRekeyAfterTimeSec};
+    uint32_t reject_after_sec{wg::kRejectAfterTimeSec};
+    uint32_t rekey_timeout_ms{wg::kRekeyTimeoutSec * 1000};
+    uint32_t rekey_attempt_ms{wg::kRekeyAttemptTimeSec * 1000};
 };
 
 LandFn make_wg_landing(WgLandingConfig config);
