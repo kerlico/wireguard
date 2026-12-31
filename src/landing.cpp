@@ -1,5 +1,7 @@
 #include "wg.hpp"
 #include "ip_stack.hpp"
+#include "endpoint.hpp"
+#include "udp_io.hpp"
 #include "kerlico/core/fast_containers.hpp"
 #include "kerlico/core/socket_tune.hpp"
 
@@ -14,15 +16,11 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
-#include <fcntl.h>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
-#ifdef __linux__
-#include <sys/uio.h>
-#endif
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -31,233 +29,13 @@ namespace kerlico {
 
 namespace {
 
-void set_nonblocking_fd(int fd) {
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-}
+using wg::LandingAtomicEndpoint;
+using wg::ResolvedEndpoint;
+using wg::SockAddr;
+using wg::parse_ip_endpoint;
+using wg::parse_local_ip_or_cidr;
+using wg::strip_ip_brackets;
 
-void set_nosigpipe_fd(int fd) {
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#else
-    (void)fd;
-#endif
-}
-
-void set_udp_socket_buffers_fd(int fd) {
-    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
-        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
-    }
-    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
-        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
-    }
-}
-
-void clear_udp_fd_error(int fd) {
-    int so_err = 0;
-    socklen_t err_len = sizeof(so_err);
-    (void)::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len);
-#ifdef __linux__
-    uint8_t err_buf[256];
-    while (::recv(fd, err_buf, sizeof(err_buf), MSG_ERRQUEUE | MSG_DONTWAIT) > 0) {}
-#endif
-}
-
-std::string strip_ip_brackets(const std::string& text) {
-    if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
-        return text.substr(1, text.size() - 2);
-    }
-    return text;
-}
-
-std::optional<wg::stack::IpAddr> parse_local_ip_or_cidr(const std::string& text) {
-    if (text.empty()) return std::nullopt;
-    auto slash = text.find('/');
-    std::string bare = (slash == std::string::npos) ? text : text.substr(0, slash);
-    return wg::stack::IpAddr::parse(strip_ip_brackets(bare));
-}
-
-struct LandingSockAddr {
-    union {
-        sockaddr sa;
-        sockaddr_in v4;
-        sockaddr_in6 v6;
-    };
-};
-
-struct ResolvedEndpoint {
-    LandingSockAddr addr{};
-    socklen_t len{0};
-    int family{0};
-};
-
-bool parse_ip_endpoint(const std::string& host_or_ip, uint16_t port, ResolvedEndpoint& out) {
-    std::string clean = strip_ip_brackets(host_or_ip);
-    if (clean.empty()) return false;
-
-    in_addr v4{};
-    if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
-        std::memset(&out.addr.v4, 0, sizeof(out.addr.v4));
-        out.addr.v4.sin_family = AF_INET;
-        out.addr.v4.sin_addr = v4;
-        out.addr.v4.sin_port = htons(port);
-        out.len = sizeof(sockaddr_in);
-        out.family = AF_INET;
-        return true;
-    }
-
-    in6_addr v6{};
-    if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
-        std::memset(&out.addr.v6, 0, sizeof(out.addr.v6));
-        out.addr.v6.sin6_family = AF_INET6;
-        out.addr.v6.sin6_addr = v6;
-        out.addr.v6.sin6_port = htons(port);
-        out.len = sizeof(sockaddr_in6);
-        out.family = AF_INET6;
-        return true;
-    }
-
-    // Scoped IPv6 literal fallback (e.g. fe80::1%lo0).
-    if (clean.find(':') != std::string::npos) {
-        addrinfo hints{};
-        hints.ai_flags = AI_NUMERICHOST;
-        hints.ai_family = AF_INET6;
-        hints.ai_socktype = SOCK_DGRAM;
-        addrinfo* res = nullptr;
-        if (::getaddrinfo(clean.c_str(), nullptr, &hints, &res) == 0 && res != nullptr) {
-            bool ok = false;
-            if (res->ai_family == AF_INET6 && res->ai_addrlen >= sizeof(sockaddr_in6)) {
-                std::memcpy(&out.addr.v6, res->ai_addr, sizeof(sockaddr_in6));
-                out.addr.v6.sin6_port = htons(port);
-                out.len = sizeof(sockaddr_in6);
-                out.family = AF_INET6;
-                ok = true;
-            }
-            ::freeaddrinfo(res);
-            if (ok) return true;
-        }
-    }
-    return false;
-}
-
-bool can_route_endpoint(const ResolvedEndpoint& ep) noexcept {
-    int probe = ::socket(ep.family, SOCK_DGRAM, 0);
-    if (probe < 0) return false;
-    bool routable = (::connect(probe, &ep.addr.sa, ep.len) == 0);
-    ::close(probe);
-    return routable;
-}
-
-struct LandingAtomicEndpoint {
-    std::mutex write_mutex;
-    std::atomic<uint64_t> seq{0};  // even = stable, odd = updating
-    std::atomic<bool> valid{false};
-    std::atomic<uint16_t> family{0};
-    std::atomic<uint16_t> port{0};
-    std::atomic<uint32_t> scope_id{0};
-    std::atomic<uint64_t> addr_hi{0};
-    std::atomic<uint64_t> addr_lo{0};
-    std::atomic<uint32_t> len{0};
-
-    void update_if_changed(const sockaddr* sa, socklen_t slen) noexcept {
-        if (sa == nullptr) return;
-        const uint16_t fam = sa->sa_family;
-        uint16_t p = 0;
-        uint32_t sc = 0;
-        uint64_t hi = 0;
-        uint64_t lo = 0;
-        uint32_t norm_len = 0;
-        if (fam == AF_INET) {
-            if (slen < sizeof(sockaddr_in)) return;
-            const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
-            p = sin->sin_port;
-            uint32_t a = 0;
-            std::memcpy(&a, &sin->sin_addr, 4);
-            lo = a;
-            norm_len = sizeof(sockaddr_in);
-        } else if (fam == AF_INET6) {
-            if (slen < sizeof(sockaddr_in6)) return;
-            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(sa);
-            p = sin6->sin6_port;
-            sc = sin6->sin6_scope_id;
-            std::memcpy(&hi, &sin6->sin6_addr, 8);
-            std::memcpy(&lo, reinterpret_cast<const uint8_t*>(&sin6->sin6_addr) + 8, 8);
-            norm_len = sizeof(sockaddr_in6);
-        } else {
-            return;
-        }
-
-        if (valid.load(std::memory_order_acquire) &&
-            family.load(std::memory_order_relaxed) == fam &&
-            port.load(std::memory_order_relaxed) == p &&
-            scope_id.load(std::memory_order_relaxed) == sc &&
-            addr_hi.load(std::memory_order_relaxed) == hi &&
-            addr_lo.load(std::memory_order_relaxed) == lo &&
-            len.load(std::memory_order_relaxed) == norm_len) {
-            return;
-        }
-
-        std::lock_guard<std::mutex> lock(write_mutex);
-        if (valid.load(std::memory_order_relaxed) &&
-            family.load(std::memory_order_relaxed) == fam &&
-            port.load(std::memory_order_relaxed) == p &&
-            scope_id.load(std::memory_order_relaxed) == sc &&
-            addr_hi.load(std::memory_order_relaxed) == hi &&
-            addr_lo.load(std::memory_order_relaxed) == lo &&
-            len.load(std::memory_order_relaxed) == norm_len) {
-            return;
-        }
-        seq.fetch_add(1, std::memory_order_acq_rel);
-        family.store(fam, std::memory_order_relaxed);
-        port.store(p, std::memory_order_relaxed);
-        scope_id.store(sc, std::memory_order_relaxed);
-        addr_hi.store(hi, std::memory_order_relaxed);
-        addr_lo.store(lo, std::memory_order_relaxed);
-        len.store(norm_len, std::memory_order_relaxed);
-        valid.store(true, std::memory_order_relaxed);
-        seq.fetch_add(1, std::memory_order_release);
-    }
-
-    bool load(LandingSockAddr& out, socklen_t& out_len) const noexcept {
-        for (;;) {
-            const uint64_t s1 = seq.load(std::memory_order_acquire);
-            if (s1 & 1u) continue;
-            const bool v = valid.load(std::memory_order_relaxed);
-            const uint16_t fam = family.load(std::memory_order_relaxed);
-            const uint16_t p = port.load(std::memory_order_relaxed);
-            const uint32_t sc = scope_id.load(std::memory_order_relaxed);
-            const uint64_t hi = addr_hi.load(std::memory_order_relaxed);
-            const uint64_t lo = addr_lo.load(std::memory_order_relaxed);
-            const uint32_t l = len.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (seq.load(std::memory_order_relaxed) != s1) continue;
-            if (!v) return false;
-            if (fam == AF_INET) {
-                std::memset(&out.v4, 0, sizeof(out.v4));
-                out.v4.sin_family = AF_INET;
-                out.v4.sin_port = p;
-                const uint32_t a = static_cast<uint32_t>(lo);
-                std::memcpy(&out.v4.sin_addr, &a, 4);
-                out_len = l ? l : sizeof(sockaddr_in);
-                return true;
-            }
-            if (fam == AF_INET6) {
-                std::memset(&out.v6, 0, sizeof(out.v6));
-                out.v6.sin6_family = AF_INET6;
-                out.v6.sin6_port = p;
-                out.v6.sin6_scope_id = sc;
-                std::memcpy(&out.v6.sin6_addr, &hi, 8);
-                std::memcpy(reinterpret_cast<uint8_t*>(&out.v6.sin6_addr) + 8, &lo, 8);
-                out_len = l ? l : sizeof(sockaddr_in6);
-                return true;
-            }
-            return false;
-        }
-    }
-};
 
 class WgLandingTunnel : public std::enable_shared_from_this<WgLandingTunnel> {
 public:
@@ -366,10 +144,7 @@ private:
     }
 
     void wake_io() noexcept {
-        if (wake_pipe_[1] >= 0) {
-            uint8_t b = 1;
-            (void)::write(wake_pipe_[1], &b, 1);
-        }
+        wakeup_.signal();
     }
 
     bool init_static_config() {
@@ -489,14 +264,7 @@ private:
         if (fd6 >= 0) {
             ::close(fd6);
         }
-        if (wake_pipe_[0] >= 0) {
-            ::close(wake_pipe_[0]);
-            wake_pipe_[0] = -1;
-        }
-        if (wake_pipe_[1] >= 0) {
-            ::close(wake_pipe_[1]);
-            wake_pipe_[1] = -1;
-        }
+        wakeup_.reset();
     }
 
     std::optional<std::pair<wg::stack::IpAddr, wg::stack::IpAddr>> resolve_target_ip(
@@ -567,17 +335,17 @@ private:
             if (cur >= 0) return cur;
             int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
             if (fd < 0) return -1;
-            set_nosigpipe_fd(fd);
-            set_udp_socket_buffers_fd(fd);
+            wg::set_nosigpipe(fd);
+            wg::set_udp_socket_buffers(fd);
             sockaddr_in bind4{};
             bind4.sin_family = AF_INET;
             bind4.sin_addr.s_addr = htonl(INADDR_ANY);
             bind4.sin_port = 0;
-            if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind4), sizeof(bind4)) != 0) {
+            if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind4), sizeof(bind4)) != 0 ||
+                !wg::set_nonblocking(fd)) {
                 ::close(fd);
                 return -1;
             }
-            set_nonblocking_fd(fd);
             udp4_fd_.store(fd, std::memory_order_release);
             wake_io();
             return fd;
@@ -587,22 +355,22 @@ private:
             if (cur >= 0) return cur;
             int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
             if (fd < 0) return -1;
-            set_nosigpipe_fd(fd);
+            wg::set_nosigpipe(fd);
             int one = 1;
             if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0) {
                 ::close(fd);
                 return -1;
             }
-            set_udp_socket_buffers_fd(fd);
+            wg::set_udp_socket_buffers(fd);
             sockaddr_in6 bind6{};
             bind6.sin6_family = AF_INET6;
             bind6.sin6_addr = in6addr_any;
             bind6.sin6_port = 0;
-            if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind6), sizeof(bind6)) != 0) {
+            if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind6), sizeof(bind6)) != 0 ||
+                !wg::set_nonblocking(fd)) {
                 ::close(fd);
                 return -1;
             }
-            set_nonblocking_fd(fd);
             udp6_fd_.store(fd, std::memory_order_release);
             wake_io();
             return fd;
@@ -613,18 +381,13 @@ private:
     bool ensure_io_thread_locked() {
         if (io_started_.load(std::memory_order_relaxed)) return true;
         if (stopping_.load(std::memory_order_relaxed)) return false;
-        if (::pipe(wake_pipe_) != 0) {
+        if (!wakeup_.open()) {
             return false;
         }
-        set_nonblocking_fd(wake_pipe_[0]);
-        set_nonblocking_fd(wake_pipe_[1]);
         try {
             io_thread_ = CompactThread([this]() { io_loop(); });
         } catch (...) {
-            ::close(wake_pipe_[0]);
-            ::close(wake_pipe_[1]);
-            wake_pipe_[0] = -1;
-            wake_pipe_[1] = -1;
+            wakeup_.reset();
             return false;
         }
         io_started_.store(true, std::memory_order_release);
@@ -644,7 +407,7 @@ private:
             return {};
         }
         cached_endpoints_ = usable;
-        if (!peer_ep_.valid.load(std::memory_order_relaxed)) {
+        if (!peer_ep_.has_endpoint()) {
             peer_ep_.update_if_changed(&usable[0].addr.sa, usable[0].len);
             endpoint_cursor_ = 1;
         }
@@ -693,7 +456,7 @@ private:
 
     void send_outer_datagram(const uint8_t* data, size_t len) const noexcept {
         if (data == nullptr || len == 0 || stopping_.load(std::memory_order_relaxed)) return;
-        LandingSockAddr ep{};
+        SockAddr ep{};
         socklen_t ep_len = 0;
         if (!peer_ep_.load(ep, ep_len)) return;
         const int fd = (ep.sa.sa_family == AF_INET6)
@@ -912,7 +675,7 @@ private:
                                   size_t ip_len,
                                   std::chrono::steady_clock::time_point now) {
         if (stopping_.load(std::memory_order_relaxed) || !sess.aead) return false;
-        LandingSockAddr dst_ep{};
+        SockAddr dst_ep{};
         socklen_t dst_len = 0;
         if (!peer_ep_.load(dst_ep, dst_len)) return false;
         const int out_fd = (dst_ep.sa.sa_family == AF_INET6)
@@ -928,28 +691,16 @@ private:
 #ifdef __linux__
         const bool on_rx_thread = (current_rx_owner() == this);
         if (on_rx_thread && rx_tx_batch_.active) {
-            rx_tx_batch_.ensure_buf(needed);
-            if ((rx_tx_batch_.fd >= 0 && rx_tx_batch_.fd != out_fd) ||
-                rx_tx_batch_.count >= TxBatch::kMaxPackets ||
-                rx_tx_batch_.used + needed > rx_tx_batch_.buf.capacity()) {
-                rx_tx_batch_.flush();
-            }
-            const size_t off = rx_tx_batch_.used;
+            auto output = rx_tx_batch_.prepare(out_fd, needed);
             auto wire = wg::seal_transport_packet_direct(
                 sess.peer_index, counter, *sess.aead,
                 ip_data, ip_len, config_.mtu,
-                rx_tx_batch_.buf.data() + off, rx_tx_batch_.buf.capacity() - off);
+                output.data(), output.size());
             if (wire.empty()) return false;
             need_passive_keepalive_.store(false, std::memory_order_relaxed);
             last_tx_ns_.store(now_ns(now), std::memory_order_relaxed);
             apply_reserved_out(wire);
-            rx_tx_batch_.fd = out_fd;
-            const size_t idx = rx_tx_batch_.count++;
-            rx_tx_batch_.offsets[idx] = off;
-            rx_tx_batch_.lens[idx] = wire.size();
-            rx_tx_batch_.eps[idx] = dst_ep;
-            rx_tx_batch_.ep_lens[idx] = dst_len;
-            rx_tx_batch_.used += wire.size();
+            rx_tx_batch_.commit(out_fd, wire.size(), dst_ep, dst_len);
             if (ip_len > 0 && sess.needs_rekey(now, rekey_after_, counter) &&
                 !has_pending_handshake_.load(std::memory_order_relaxed)) {
                 maybe_start_async_handshake(now, nullptr);
@@ -1055,7 +806,7 @@ private:
             std::lock_guard<std::mutex> slock(session_mutex_);
 
             bool changed = false;
-            // 1. Hard-expire sessions at REJECT_AFTER_TIME (180s by default).
+            // All three session slots share REJECT_AFTER_TIME (180 s by default).
             if (previous_session_ && !previous_session_->is_valid(now, reject_after_)) {
                 previous_session_.reset();
                 changed = true;
@@ -1072,8 +823,8 @@ private:
             }
             if (changed) publish_snapshot_locked();
 
-            // 2. Clean up timed-out pending_handshake_ after REKEY_ATTEMPT_TIME (90s),
-            //    or after REKEY_TIMEOUT when idle with no active dialers/flows/staged packets.
+            // A synchronous dial owns its attempt. With no dialer, stop after
+            // REKEY_ATTEMPT_TIME (90 s) or one REKEY_TIMEOUT when fully idle.
             if (pending_handshake_.has_value() && !has_dialers) {
                 const bool attempt_budget_exhausted =
                     handshake_cycle_active_ &&
@@ -1087,9 +838,8 @@ private:
                 }
             }
 
-            // 3. Proactive rekey when active session reaches REKEY_AFTER_TIME (120s)
-            //    or REKEY_AFTER_MESSAGES, plus background retry for expired sessions
-            //    while flows or staged packets are waiting.
+            // Active traffic can rekey at REKEY_AFTER_TIME (120 s) or
+            // REKEY_AFTER_MESSAGES. Keep retrying for staged packets after expiry.
             if (!has_dialers) {
                 bool want_rekey = false;
                 if (active_session_) {
@@ -1128,9 +878,8 @@ private:
                 }
             }
 
-            // 4. Passive keepalive (KEEPALIVE_TIMEOUT = 10s, boringtun#495):
-            //    after receiving authenticated data, send an empty Type 4 keepalive
-            //    if we haven't transmitted anything back within 10s.
+            // Authenticated data needs an empty Type 4 reply only after
+            // KEEPALIVE_TIMEOUT (10 s) with no intervening transmission.
             if (active_session_) {
                 const int64_t t_now = now_ns(now);
                 constexpr int64_t kKeepaliveNs =
@@ -1176,87 +925,12 @@ private:
         return owner;
     }
 
-#ifdef __linux__
-    struct TxBatch {
-        static constexpr size_t kMaxPackets = 32;
-        static constexpr size_t kBufCap = 4096;
-        bool active{false};
-        int fd{-1};
-        size_t count{0};
-        size_t used{0};
-        AlignedRawBuf buf;
-        size_t offsets[kMaxPackets]{};
-        size_t lens[kMaxPackets]{};
-        LandingSockAddr eps[kMaxPackets]{};
-        socklen_t ep_lens[kMaxPackets]{};
-
-        void ensure_buf(size_t need) {
-            if (buf.capacity() < std::max(kBufCap, need)) {
-                buf.ensure_capacity(std::max(kBufCap, need), used);
-            }
-        }
-
-        void flush() noexcept {
-            if (count == 0 || fd < 0) {
-                count = 0;
-                used = 0;
-                fd = -1;
-                return;
-            }
-            iovec iovs[kMaxPackets];
-            mmsghdr msgs[kMaxPackets]{};
-            for (size_t i = 0; i < count; ++i) {
-                iovs[i].iov_base = buf.data() + offsets[i];
-                iovs[i].iov_len = lens[i];
-                msgs[i].msg_hdr.msg_name = &eps[i].sa;
-                msgs[i].msg_hdr.msg_namelen = ep_lens[i];
-                msgs[i].msg_hdr.msg_iov = &iovs[i];
-                msgs[i].msg_hdr.msg_iovlen = 1;
-            }
-            size_t sent = 0;
-            while (sent < count) {
-                int rc = ::sendmmsg(fd, msgs + sent,
-                                    static_cast<unsigned int>(count - sent), MSG_DONTWAIT);
-                if (rc <= 0) {
-                    if (rc < 0 && errno == EINTR) continue;
-                    break;
-                }
-                sent += static_cast<size_t>(rc);
-            }
-            count = 0;
-            used = 0;
-            fd = -1;
-        }
-    };
-#endif
-
     void io_loop() {
         current_rx_owner() = this;
         struct ResetRxOwner {
             ~ResetRxOwner() { current_rx_owner() = nullptr; }
         } reset_owner;
-#ifdef __linux__
-        constexpr unsigned int kBatchSize = 64;
-        const size_t slot_size = std::max<size_t>(
-            2048, std::min<size_t>(65'536, static_cast<size_t>(config_.mtu) + 256));
-        AlignedRawBuf batch_buf;
-        batch_buf.ensure_capacity(kBatchSize * slot_size);
-        std::array<iovec, kBatchSize> iovs{};
-        std::array<mmsghdr, kBatchSize> msgs{};
-        std::array<sockaddr_storage, kBatchSize> addrs{};
-        for (unsigned int i = 0; i < kBatchSize; ++i) {
-            iovs[i].iov_base = batch_buf.data() + i * slot_size;
-            iovs[i].iov_len = slot_size;
-            msgs[i].msg_hdr.msg_name = &addrs[i];
-            msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
-            msgs[i].msg_hdr.msg_iov = &iovs[i];
-            msgs[i].msg_hdr.msg_iovlen = 1;
-        }
-#else
-        AlignedRawBuf buffer;
-        buffer.ensure_capacity(std::max<size_t>(
-            8192, std::min<size_t>(65'536, static_cast<size_t>(config_.mtu) + 512)));
-#endif
+        wg::UdpReceiver receiver(config_.mtu);
         auto last_tick = std::chrono::steady_clock::now();
         auto last_timer = last_tick;
         bool drain_more4 = false;
@@ -1282,7 +956,7 @@ private:
                 }
 
                 pollfd pfds[3]{};
-                pfds[0].fd = wake_pipe_[0];
+                pfds[0].fd = wakeup_.fd();
                 pfds[0].events = POLLIN;
                 nfds_t nfds = 1;
                 int idx4 = -1;
@@ -1304,21 +978,20 @@ private:
                 if (stopping_.load(std::memory_order_relaxed)) break;
 
                 if (rc > 0 && (pfds[0].revents & POLLIN)) {
-                    uint8_t drain[64];
-                    while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                    wakeup_.drain();
                     if (stopping_.load(std::memory_order_relaxed)) break;
                 }
 
                 if (rc > 0 && idx4 >= 0) {
                     if (pfds[idx4].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                        clear_udp_fd_error(fd4);
+                        wg::clear_udp_socket_error(fd4);
                         if (pfds[idx4].revents & POLLNVAL) break;
                     }
                     ready4 = (pfds[idx4].revents & POLLIN) != 0;
                 }
                 if (rc > 0 && idx6 >= 0) {
                     if (pfds[idx6].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                        clear_udp_fd_error(fd6);
+                        wg::clear_udp_socket_error(fd6);
                         if (pfds[idx6].revents & POLLNVAL) break;
                     }
                     ready6 = (pfds[idx6].revents & POLLIN) != 0;
@@ -1331,46 +1004,17 @@ private:
                 in_rx_wave_ = true;
 #ifdef __linux__
                 rx_tx_batch_.active = true;
-                auto drain_fd = [&](int sfd) -> bool {
-                    if (sfd < 0) return false;
-                    int got = ::recvmmsg(sfd, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
-                    if (got <= 0) return false;
-                    for (int i = 0; i < got; ++i) {
-                        const size_t idx = static_cast<size_t>(i);
-                        const size_t len = msgs[idx].msg_len;
-                        const socklen_t flen = msgs[idx].msg_hdr.msg_namelen;
-                        if (len > 0 && !(msgs[idx].msg_hdr.msg_flags & MSG_TRUNC)) {
-                            uint8_t* pkt = batch_buf.data() + idx * slot_size;
-                            clear_reserved_in(pkt, len);
-                            handle_incoming_packet(pkt, len, addrs[idx], flen, wave_now);
-                        }
-                        msgs[idx].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
-                        msgs[idx].msg_hdr.msg_flags = 0;
-                    }
-                    return static_cast<unsigned int>(got) == kBatchSize;
+#endif
+                auto receive = [&](uint8_t* pkt, size_t len, const sockaddr_storage& from,
+                                   socklen_t from_len) {
+                    clear_reserved_in(pkt, len);
+                    handle_incoming_packet(pkt, len, from, from_len, wave_now);
                 };
-                if (ready4) drain_more4 = drain_fd(fd4);
-                if (ready6) drain_more6 = drain_fd(fd6);
+                if (ready4) drain_more4 = receiver.drain(fd4, receive);
+                if (ready6) drain_more6 = receiver.drain(fd6, receive);
+#ifdef __linux__
                 rx_tx_batch_.flush();
                 rx_tx_batch_.active = false;
-#else
-                auto drain_fd = [&](int sfd) -> bool {
-                    if (sfd < 0) return false;
-                    int batch = 0;
-                    for (; batch < 64; ++batch) {
-                        sockaddr_storage from{};
-                        socklen_t from_len = sizeof(from);
-                        ssize_t n = ::recvfrom(sfd, buffer.data(), buffer.capacity(), 0,
-                                               reinterpret_cast<sockaddr*>(&from), &from_len);
-                        if (n <= 0) break;
-                        size_t len = static_cast<size_t>(n);
-                        clear_reserved_in(buffer.data(), len);
-                        handle_incoming_packet(buffer.data(), len, from, from_len, wave_now);
-                    }
-                    return batch == 64;
-                };
-                if (ready4) drain_more4 = drain_fd(fd4);
-                if (ready6) drain_more6 = drain_fd(fd6);
 #endif
                 in_rx_wave_ = false;
                 const size_t active_flows =
@@ -1640,7 +1284,7 @@ private:
     std::atomic<int> udp4_fd_{-1};
     std::atomic<int> udp6_fd_{-1};
     std::atomic<bool> io_started_{false};
-    int wake_pipe_[2]{-1, -1};
+    wg::IoWakeup wakeup_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> has_pending_handshake_{false};
     std::atomic<uint32_t> active_dialers_{0};
@@ -1652,12 +1296,14 @@ private:
     std::atomic<bool> dns_refresh_running_{false};
 
 #ifdef __linux__
-    TxBatch rx_tx_batch_;
+    wg::TxBatch rx_tx_batch_;
 #endif
     bool in_rx_wave_{false};
     std::chrono::steady_clock::time_point rx_wave_now_{};
     std::unique_ptr<wg::stack::UserSpaceStack> stack_;
 
+    // A synchronous dial can hold handshake_mutex_ across retries. Take
+    // session_mutex_ inside that lock and resolve endpoints outside both.
     std::mutex handshake_mutex_;
     std::mutex session_mutex_;
     std::condition_variable handshake_cv_;

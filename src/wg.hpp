@@ -1,21 +1,9 @@
 #pragma once
 
-/// WireGuard Noise protocol core, following RFC 7764 (WireGuard protocol)
-/// and wireguard-go device/noise-{protocol,helpers,types}.go:
-///
-///   Handshake message 1 (initiation):
-///     type(1)=1 | sender_index(4) | ephemeral(32) | enc_static(48) |
-///     enc_timestamp(28) | mac1(16) | mac2(16)
-///   Handshake message 2 (response):
-///     type(1)=2 | sender_index(4) | receiver_index(4) | ephemeral(32) |
-///     enc_empty(16) | mac1(16) | mac2(16)
-///
-///   KDFn = HKDF over HMAC-BLAKE2s; mixKey/mixHash chain per the protocol.
-///   TAIP64N timestamp; ChaCha20-Poly1305 AEAD with zero nonce.
-///   mac1 = Keyed-BLAKE2s(chaining_key, msg[..-32]); cookie MACs optional.
-///
-///   Transport: ChaCha20-Poly1305 with an 8-byte little-endian counter
-///   extended to the 12-byte nonce.
+// WireGuard Noise_IKpsk2 and transport messages follow wireguard-go.
+// Each message starts with a type byte and three reserved bytes. Handshake
+// timestamps use TAI64N. The receiver's static public key determines the
+// mac1 key. See mac1_key_for and docs/design.md for wire layouts.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
