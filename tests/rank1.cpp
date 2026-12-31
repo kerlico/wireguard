@@ -15,6 +15,7 @@
 #undef NDEBUG
 #include <cassert>
 #include <chrono>
+#include <cerrno>
 #include <cstring>
 #include <thread>
 
@@ -41,6 +42,51 @@ uint64_t counter(const Bytes& wire) {
     uint64_t value = 0;
     for (int i = 0; i != 8; ++i) value |= uint64_t(wire[8+i]) << (8*i);
     return value;
+}
+
+void check_landing_sockets() {
+    wg::LandingSockets sockets;
+    wg::IoWakeup wake;
+    assert(wake.open());
+    pollfd event{wake.fd(), POLLIN, 0};
+    assert(!sockets.ensure(AF_UNSPEC, wake));
+    assert(::poll(&event, 1, 0) == 0);
+
+    for (int family : {AF_INET, AF_INET6}) {
+        assert(sockets.fd(family) == -1);
+        if (family == AF_INET6) {
+            int probe = ::socket(AF_INET6, SOCK_DGRAM, 0);
+            if (probe < 0 && errno == EAFNOSUPPORT) continue;
+            assert(probe >= 0);
+            ::close(probe);
+        }
+        assert(sockets.ensure(family, wake));
+        assert(::poll(&event, 1, 0) == 1 && (event.revents & POLLIN));
+        wake.drain();
+        const int socket = sockets.fd(family);
+        assert(socket >= 0);
+        const int flags = ::fcntl(socket, F_GETFL, 0);
+        assert(flags >= 0 && (flags & O_NONBLOCK));
+        sockaddr_storage local{};
+        socklen_t length = sizeof(local);
+        assert(::getsockname(socket, reinterpret_cast<sockaddr*>(&local), &length) == 0);
+        assert(local.ss_family == family);
+        if (family == AF_INET6) {
+            int v6only = 0;
+            length = sizeof(v6only);
+            assert(::getsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &length) == 0);
+            assert(v6only && sockets.fd(AF_INET) != socket);
+        }
+        assert(sockets.ensure(family, wake) && sockets.fd(family) == socket);
+        assert(::poll(&event, 1, 0) == 0);
+    }
+
+    const int ipv4 = sockets.fd(AF_INET);
+    sockets.reset();
+    assert(::fcntl(ipv4, F_GETFD) == -1 && errno == EBADF);
+    assert(sockets.fd(AF_INET) == -1 && sockets.fd(AF_INET6) == -1);
+    sockets.reset();
+    assert(sockets.ensure(AF_INET, wake));
 }
 
 void check_io_wakeup() {
@@ -429,6 +475,7 @@ void check_shared_landing() {
 int main() {
     ::alarm(30);
     check_io_wakeup();
+    check_landing_sockets();
     check_counter_limit();
     check_peer_updates();
     check_shared_landing();

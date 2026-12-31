@@ -256,14 +256,7 @@ private:
             OPENSSL_cleanse(cookie_->data(), cookie_->size());
             cookie_.reset();
         }
-        int fd4 = udp4_fd_.exchange(-1, std::memory_order_acq_rel);
-        if (fd4 >= 0) {
-            ::close(fd4);
-        }
-        int fd6 = udp6_fd_.exchange(-1, std::memory_order_acq_rel);
-        if (fd6 >= 0) {
-            ::close(fd6);
-        }
+        sockets_.reset();
         wakeup_.reset();
     }
 
@@ -328,56 +321,6 @@ private:
         return out;
     }
 
-    int open_family_socket_locked(int family) {
-        if (stopping_.load(std::memory_order_relaxed)) return -1;
-        if (family == AF_INET) {
-            int cur = udp4_fd_.load(std::memory_order_relaxed);
-            if (cur >= 0) return cur;
-            int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-            if (fd < 0) return -1;
-            wg::set_nosigpipe(fd);
-            wg::set_udp_socket_buffers(fd);
-            sockaddr_in bind4{};
-            bind4.sin_family = AF_INET;
-            bind4.sin_addr.s_addr = htonl(INADDR_ANY);
-            bind4.sin_port = 0;
-            if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind4), sizeof(bind4)) != 0 ||
-                !wg::set_nonblocking(fd)) {
-                ::close(fd);
-                return -1;
-            }
-            udp4_fd_.store(fd, std::memory_order_release);
-            wake_io();
-            return fd;
-        }
-        if (family == AF_INET6) {
-            int cur = udp6_fd_.load(std::memory_order_relaxed);
-            if (cur >= 0) return cur;
-            int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
-            if (fd < 0) return -1;
-            wg::set_nosigpipe(fd);
-            int one = 1;
-            if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0) {
-                ::close(fd);
-                return -1;
-            }
-            wg::set_udp_socket_buffers(fd);
-            sockaddr_in6 bind6{};
-            bind6.sin6_family = AF_INET6;
-            bind6.sin6_addr = in6addr_any;
-            bind6.sin6_port = 0;
-            if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind6), sizeof(bind6)) != 0 ||
-                !wg::set_nonblocking(fd)) {
-                ::close(fd);
-                return -1;
-            }
-            udp6_fd_.store(fd, std::memory_order_release);
-            wake_io();
-            return fd;
-        }
-        return -1;
-    }
-
     bool ensure_io_thread_locked() {
         if (io_started_.load(std::memory_order_relaxed)) return true;
         if (stopping_.load(std::memory_order_relaxed)) return false;
@@ -399,7 +342,8 @@ private:
         std::vector<ResolvedEndpoint> usable;
         usable.reserve(candidates.size());
         for (const auto& ep : candidates) {
-            if (open_family_socket_locked(ep.family) >= 0) {
+            if (stopping_.load(std::memory_order_relaxed)) break;
+            if (sockets_.ensure(ep.family, wakeup_)) {
                 usable.push_back(ep);
             }
         }
@@ -459,9 +403,7 @@ private:
         SockAddr ep{};
         socklen_t ep_len = 0;
         if (!peer_ep_.load(ep, ep_len)) return;
-        const int fd = (ep.sa.sa_family == AF_INET6)
-                           ? udp6_fd_.load(std::memory_order_acquire)
-                           : udp4_fd_.load(std::memory_order_acquire);
+        const int fd = sockets_.fd(ep.sa.sa_family);
         if (fd >= 0) {
             (void)::sendto(fd, data, len, 0, &ep.sa, ep_len);
         }
@@ -678,9 +620,7 @@ private:
         SockAddr dst_ep{};
         socklen_t dst_len = 0;
         if (!peer_ep_.load(dst_ep, dst_len)) return false;
-        const int out_fd = (dst_ep.sa.sa_family == AF_INET6)
-                               ? udp6_fd_.load(std::memory_order_acquire)
-                               : udp4_fd_.load(std::memory_order_acquire);
+        const int out_fd = sockets_.fd(dst_ep.sa.sa_family);
         if (out_fd < 0) return false;
 
         uint64_t counter = 0;
@@ -937,8 +877,8 @@ private:
         bool drain_more6 = false;
 
         while (!stopping_.load(std::memory_order_relaxed)) {
-            const int fd4 = udp4_fd_.load(std::memory_order_acquire);
-            const int fd6 = udp6_fd_.load(std::memory_order_acquire);
+            const int fd4 = sockets_.fd(AF_INET);
+            const int fd6 = sockets_.fd(AF_INET6);
             bool ready4 = drain_more4;
             bool ready6 = drain_more6;
             drain_more4 = false;
@@ -1281,8 +1221,7 @@ private:
     wg::stack::IpAddr local_v4_{};
     wg::stack::IpAddr local_v6_{};
 
-    std::atomic<int> udp4_fd_{-1};
-    std::atomic<int> udp6_fd_{-1};
+    wg::LandingSockets sockets_;
     std::atomic<bool> io_started_{false};
     wg::IoWakeup wakeup_;
     std::atomic<bool> stopping_{false};

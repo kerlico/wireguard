@@ -29,11 +29,14 @@ flowchart TB
     CLI --> NOISE --> WG
     NOISE --> TRAN
     TRAN --> STACK
-    UDP["src/udp_io.cpp<br/>UDP sockets, wakeups and batching"]
+    UDP["src/udp_io.cpp<br/>UDP receives, wakeups and batching"]
+    SOCKETS["LandingSockets<br/>one UDP socket per address family"]
     EP["src/endpoint.cpp<br/>address parsing and endpoint snapshots"]
     TRAN --> UDP
     TRAN --> EP
     LAND --> UDP
+    LAND --> SOCKETS
+    SOCKETS --> UDP
     LAND --> EP
     LAND --> WG
     STACK -- "Handoff per inner flow" --> OUT
@@ -48,7 +51,8 @@ The inbound and landing share the protocol core. Each maintains its own UDP sock
 | `src/wg.cpp/.hpp` | Noise handshake, KDF, local BLAKE2s implementation (RFC 7693), transport AEAD, replay window and `WgPeerAccount` |
 | `src/inbound.cpp` | `WgInbound`: UDP listener, handshakes, peer table, inner-packet dispatch |
 | `src/landing.cpp` | `make_wg_landing`: the client-side Noise_IKpsk2 dialer |
-| `src/udp_io.cpp/.hpp` | Socket setup, `UdpReceiver` for both roles and the Linux-only `TxBatch`. Each receive thread owns its buffers. Both roles close the socket if nonblocking setup fails. `IoWakeup` drains notifications between polls and releases its pipe after the reader joins. |
+| `src/udp_io.cpp/.hpp` | `LandingSockets` opens one nonblocking UDP socket per address family under `session_mutex_`. Publication wakes the I/O thread. The tunnel closes both sockets after the I/O and DNS workers have joined and the IP stack has closed its flows. |
+| `src/udp_io.cpp/.hpp` | `UdpReceiver` for both roles and the Linux-only `TxBatch`. Each receive thread owns its buffers. Both roles close the socket if nonblocking setup fails. `IoWakeup` drains notifications between polls and releases its pipe after the reader joins. |
 | `src/endpoint.cpp/.hpp` | Literal and scoped IP parsing, candidate checks, `EndpointSnapshot` reads and publication. Only the inbound reader updates `AtomicEndpoint`. `LandingAtomicEndpoint` serializes concurrent writers. |
 | `src/ip_stack.hpp` | alias of the SDK's `kerlico/ip_stack` (`kerlico::wg::stack`) |
 | `src/module.cpp` | `kerlico::modules::wireguard()`: JSON → inbound / landing |
@@ -182,7 +186,8 @@ The landing takes `address`, `port` and `dns` from the SDK’s `LandingSpec`. It
 |---|---|
 | `wg` | BLAKE2s RFC 7693 vectors, HMAC, KDF, AEAD, key parsing, TAI64N nanosecond monotonicity and wall-clock bound, message roundtrips, in-place authentication and replay rejection, transport padding and exact send lengths |
 | `wg_inbound` | inbound ↔ landing: multi-chunk TCP across MTU, domain targets via DNS, UDP datagrams, dial failure → inner TCP RST and ACK, ICMPv4 Echo, roaming and source CIDR checks (empty `allowedIPs` fail-closed and overlapping subnet rejection), unauthorized peer rejection and `remove_user` revocation, IPv6 carrier + dual-stack DNS failover + inner IPv6, proactive rekeying and post-expiry on-demand re-handshake |
-| `wg_rank1` | Wakeup draining and reopening, counter exhaustion, concurrent replies, peer updates, previous and pending session handling, revocation during receive and concurrent writers on one landing |
+| `wg_rank1` | Per-family socket creation and reuse, poll notification on first publication, descriptor cleanup, wakeup draining and reopening |
+| `wg_rank1` | Counter exhaustion, concurrent replies, peer updates, previous and pending session handling, revocation during receive and concurrent writers on one landing |
 
 ## 10. Performance
 

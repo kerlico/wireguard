@@ -29,11 +29,14 @@ flowchart TB
     CLI --> NOISE --> WG
     NOISE --> TRAN
     TRAN --> STACK
-    UDP["src/udp_io.cpp<br/>UDP 套接字、唤醒与批量收发"]
+    UDP["src/udp_io.cpp<br/>UDP 收包、唤醒与批量收发"]
+    SOCKETS["LandingSockets<br/>每个地址族一个 UDP 套接字"]
     EP["src/endpoint.cpp<br/>地址解析和端点快照"]
     TRAN --> UDP
     TRAN --> EP
     LAND --> UDP
+    LAND --> SOCKETS
+    SOCKETS --> UDP
     LAND --> EP
     LAND --> WG
     STACK -- "逐流交接 Handoff" --> OUT
@@ -48,7 +51,8 @@ flowchart TB
 | `src/wg.cpp/.hpp` | Noise 握手、KDF、自行实现的 BLAKE2s（RFC 7693）、传输层 AEAD、防重放窗口和 `WgPeerAccount` |
 | `src/inbound.cpp` | `WgInbound` 负责 UDP 监听、握手、对端表和内层报文分发 |
 | `src/landing.cpp` | `make_wg_landing` 创建客户端 Noise_IKpsk2 拨号器 |
-| `src/udp_io.cpp/.hpp` | 套接字设置、两种角色共用的 `UdpReceiver` 和 Linux 专用的 `TxBatch`。各接收线程独占自己的缓冲区。若无法切换到非阻塞模式，入站和落地端都会关闭套接字。`IoWakeup` 在两次轮询间排空通知，读取线程退出后才释放管道。 |
+| `src/udp_io.cpp/.hpp` | `LandingSockets` 在 `session_mutex_` 保护下为每个地址族按需打开一个非阻塞 UDP 套接字。发布新描述符后唤醒 I/O 线程。I/O 与 DNS 线程退出且 IP 栈关闭所有流后，隧道再关闭两个套接字。 |
+| `src/udp_io.cpp/.hpp` | 两种角色共用的 `UdpReceiver` 和 Linux 专用的 `TxBatch`。各接收线程独占自己的缓冲区。若无法切换到非阻塞模式，入站和落地端都会关闭套接字。`IoWakeup` 在两次轮询间排空通知，读取线程退出后才释放管道。 |
 | `src/endpoint.cpp/.hpp` | 解析 IP 字面量和带作用域的地址、检查候选端点、读写 `EndpointSnapshot`。只有入站读取线程更新 `AtomicEndpoint`，`LandingAtomicEndpoint` 则将并发写入串行化。 |
 | `src/ip_stack.hpp` | 将 SDK 的 `kerlico/ip_stack` 映射到 `kerlico::wg::stack` |
 | `src/module.cpp` | `kerlico::modules::wireguard()` 解析 JSON，创建入站或落地实例 |
@@ -182,7 +186,8 @@ flowchart TB
 |---|---|
 | `wg` | BLAKE2s RFC 7693 向量、HMAC、KDF、AEAD、密钥解析、TAI64N 纳秒级单调性与实际时间上界、消息编解码往返、原地认证、防重放、传输填充和实际发送长度 |
 | `wg_inbound` | 入站与落地互通，包括跨 MTU 的多段 TCP、DNS 域名目标、UDP 数据报、拨号失败时的内层 TCP RST 和 ACK、ICMPv4 Echo、漫游、源 CIDR 检查（`allowedIPs` 为空时拒绝所有报文和拒绝网段重叠）、拒绝未授权对端、`remove_user` 撤销、IPv6 承载、双栈 DNS 故障切换、内层 IPv6、主动换钥和过期后按需重新握手 |
-| `wg_rank1` | 唤醒通知的排空和管道重新打开、计数器耗尽、并发回复、对端更新、上一代与待确认会话处理、接收期间撤销和同一落地上的并发写入 |
+| `wg_rank1` | 按地址族创建与复用套接字、首次发布时唤醒轮询线程、描述符回收、唤醒通知的排空和管道重新打开 |
+| `wg_rank1` | 计数器耗尽、并发回复、对端更新、上一代与待确认会话处理、接收期间撤销和同一落地上的并发写入 |
 
 ## 10. 性能
 

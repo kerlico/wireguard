@@ -47,6 +47,43 @@ void IoWakeup::drain() noexcept {
     while (::read(reader_, bytes, sizeof(bytes)) > 0) {}
 }
 
+bool LandingSockets::ensure(int family, IoWakeup& wakeup) noexcept {
+    if (family != AF_INET && family != AF_INET6) return false;
+    if (fd(family) >= 0) return true;
+
+    const int socket = ::socket(family, SOCK_DGRAM, 0);
+    if (socket < 0) return false;
+    set_nosigpipe(socket);
+    if (family == AF_INET6) {
+        const int one = 1;
+        if (::setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0) {
+            ::close(socket);
+            return false;
+        }
+    }
+    set_udp_socket_buffers(socket);
+    sockaddr_storage local{};
+    local.ss_family = family;
+    const socklen_t length = family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    if (::bind(socket, reinterpret_cast<const sockaddr*>(&local), length) != 0 ||
+        !set_nonblocking(socket)) {
+        ::close(socket);
+        return false;
+    }
+
+    auto& slot = family == AF_INET6 ? ipv6_ : ipv4_;
+    slot.store(socket, std::memory_order_release);
+    wakeup.signal();
+    return true;
+}
+
+void LandingSockets::reset() noexcept {
+    for (auto* slot : {&ipv4_, &ipv6_}) {
+        const int socket = slot->exchange(-1, std::memory_order_acq_rel);
+        if (socket >= 0) ::close(socket);
+    }
+}
+
 void set_nosigpipe(int fd) {
 #ifdef SO_NOSIGPIPE
     int one = 1;
