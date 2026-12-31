@@ -1,10 +1,11 @@
-// Standalone regression draft for the Type 4 session and peer lifetime contract.
-// Adapted from tests/inbound.cpp (raw ICMP and UDP) and tests/wg.cpp (transport views).
+// Type 4 peer lifetime, shared landing writes and reusable I/O wakeups.
 #include "wg.hpp"
 #include "ip_stack.hpp"
+#include "udp_io.hpp"
 
 #include <openssl/rand.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -40,6 +41,31 @@ uint64_t counter(const Bytes& wire) {
     uint64_t value = 0;
     for (int i = 0; i != 8; ++i) value |= uint64_t(wire[8+i]) << (8*i);
     return value;
+}
+
+void check_io_wakeup() {
+    assert(!wg::set_nonblocking(-1));
+    wg::IoWakeup wake;
+    assert(wake.fd() == -1);
+    wake.signal();
+    for (int round = 0; round < 2; ++round) {
+        assert(wake.open());
+        assert(!wake.open());
+        const int flags = ::fcntl(wake.fd(), F_GETFL, 0);
+        assert(flags >= 0 && (flags & O_NONBLOCK) != 0);
+        pollfd event{wake.fd(), POLLIN, 0};
+        assert(::poll(&event, 1, 0) == 0);
+        wake.signal();
+        wake.signal();
+        assert(::poll(&event, 1, 0) == 1 && (event.revents & POLLIN));
+        wake.drain();
+        assert(::poll(&event, 1, 0) == 0);
+        wake.signal();
+        assert(::poll(&event, 1, 0) == 1 && (event.revents & POLLIN));
+        wake.reset();
+        wake.reset();
+        assert(wake.fd() == -1);
+    }
 }
 
 void check_counter_limit() {
@@ -402,6 +428,7 @@ void check_shared_landing() {
 
 int main() {
     ::alarm(30);
+    check_io_wakeup();
     check_counter_limit();
     check_peer_updates();
     check_shared_landing();

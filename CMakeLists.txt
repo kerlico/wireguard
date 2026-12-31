@@ -1,5 +1,5 @@
 # kerlico/wireguard — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-wireguard LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -8,6 +8,10 @@ endif()
 option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
 add_library(kerlico-wireguard STATIC
+  src/endpoint.cpp
+  src/endpoint.hpp
+  src/udp_io.cpp
+  src/udp_io.hpp
   src/wg.cpp
   src/inbound.cpp
   src/landing.cpp

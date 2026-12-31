@@ -1,5 +1,5 @@
 // WireGuard module entry point: Noise_IKpsk2 inbound with the built-in
-// user-space IP stack (`wg` / `wireguard`) and landing. See docs/architecture.md.
+// user-space IP stack (`wg` / `wireguard`) and landing. See docs/design.md.
 
 #include "kerlico/module/module.hpp"
 #include "wg.hpp"
