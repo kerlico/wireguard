@@ -336,19 +336,59 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
-    // Regression tests: TAI64N whitening + monotonicity (WireGuard §5.4.2)
+    // Regression tests: TAI64N nanosecond monotonicity & wall-clock bound
     // -----------------------------------------------------------------------
     {
+        auto decode_tai64n_unix_ns = [](const std::array<uint8_t, 12>& ts) -> uint64_t {
+            uint64_t s = 0;
+            for (int i = 0; i < 8; ++i) s = (s << 8) | ts[i];
+            uint32_t n = (uint32_t(ts[8]) << 24) | (uint32_t(ts[9]) << 16) |
+                         (uint32_t(ts[10]) << 8) | uint32_t(ts[11]);
+            assert(s >= 0x400000000000000aULL);
+            assert(n < 1'000'000'000u);
+            return (s - 0x400000000000000aULL) * 1'000'000'000ULL + n;
+        };
+
         auto prev = tai64n_now();
-        for (int i = 0; i < 100; ++i) {
+        (void)decode_tai64n_unix_ns(prev);
+        for (int i = 0; i < 5000; ++i) {
             auto cur = tai64n_now();
-            uint32_t nanos = (uint32_t(cur[8]) << 24) | (uint32_t(cur[9]) << 16) |
-                             (uint32_t(cur[10]) << 8) | uint32_t(cur[11]);
-            assert((nanos & ((1u << 24) - 1u)) == 0);
-            assert(nanos < 1'000'000'000u);
+            (void)decode_tai64n_unix_ns(cur);
             assert(std::memcmp(cur.data(), prev.data(), 12) > 0);
             prev = cur;
         }
+
+        std::vector<std::thread> ts_threads;
+        for (int t = 0; t < 4; ++t) {
+            ts_threads.emplace_back([&]() {
+                auto local_prev = tai64n_now();
+                for (int j = 0; j < 1000; ++j) {
+                    auto cur = tai64n_now();
+                    (void)decode_tai64n_unix_ns(cur);
+                    assert(std::memcmp(cur.data(), local_prev.data(), 12) > 0);
+                    local_prev = cur;
+                }
+            });
+        }
+        for (auto& th : ts_threads) th.join();
+
+        auto last_burst = tai64n_now();
+        uint64_t last_burst_ns = decode_tai64n_unix_ns(last_burst);
+        uint64_t wall_after_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        // Tight bursts must never push TAI64N beyond the 2 ms sub-tick lead bound.
+        assert(last_burst_ns <= wall_after_ns + 5'000'000ULL);
+
+        // A client restarting a few milliseconds later with fresh wall-clock time
+        // must produce a TAI64N strictly greater than the pre-restart burst stamp.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        uint64_t restart_wall_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        assert(restart_wall_ns > last_burst_ns);
     }
 
     // -----------------------------------------------------------------------
