@@ -4,6 +4,7 @@
 #include "kerlico/core/fast_containers.hpp"
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <span>
 #ifdef __linux__
@@ -38,6 +39,29 @@ private:
     std::mutex writer_lock_;
     int reader_{-1};
     int writer_{-1};
+};
+
+// The landing serializes creation under the session mutex. Readers borrow
+// each published descriptor until stop() joins the I/O and DNS workers and
+// closes the stack. A new family wakes the poller to rebuild its fd list.
+class LandingSockets {
+public:
+    LandingSockets() = default;
+    ~LandingSockets() { reset(); }
+    LandingSockets(const LandingSockets&) = delete;
+    LandingSockets& operator=(const LandingSockets&) = delete;
+
+    bool ensure(int family, IoWakeup& wakeup) noexcept;
+    int fd(int family) const noexcept {
+        if (family == AF_INET) return ipv4_.load(std::memory_order_acquire);
+        if (family == AF_INET6) return ipv6_.load(std::memory_order_acquire);
+        return -1;
+    }
+    void reset() noexcept;
+
+private:
+    std::atomic<int> ipv4_{-1};
+    std::atomic<int> ipv6_{-1};
 };
 
 // One receiver per I/O thread. The callback may modify packet bytes in place
