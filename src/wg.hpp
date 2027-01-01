@@ -408,6 +408,7 @@ struct WgLandingConfig {
     uint32_t rekey_attempt_ms{wg::kRekeyAttemptTimeSec * 1000};
 };
 
+bool validate_wg_landing_config(const WgLandingConfig& config) noexcept;
 LandFn make_wg_landing(WgLandingConfig config);
 
 namespace wg {
@@ -415,6 +416,7 @@ using kerlico::WgInbound;
 using kerlico::WgLandingConfig;
 using kerlico::WgPeerAccount;
 using kerlico::make_wg_landing;
+using kerlico::validate_wg_landing_config;
 }  // namespace wg
 
 }  // namespace kerlico

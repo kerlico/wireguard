@@ -22,6 +22,7 @@ PublicKey public_of(const PrivateKey& private_key) {
     clamped.bytes[31] |= 64;
     PublicKey out;
     X25519_public_from_private(out.bytes.data(), clamped.bytes.data());
+    OPENSSL_cleanse(clamped.bytes.data(), clamped.bytes.size());
     return out;
 }
 
@@ -32,13 +33,37 @@ std::optional<std::array<uint8_t, kKeySize>> x25519(
     clamped.bytes[31] &= 127;
     clamped.bytes[31] |= 64;
     std::array<uint8_t, 32> out{};
-    if (X25519(out.data(), clamped.bytes.data(), peer_public.bytes.data()) != 1) {
+    const int ok = X25519(out.data(), clamped.bytes.data(), peer_public.bytes.data());
+    OPENSSL_cleanse(clamped.bytes.data(), clamped.bytes.size());
+    if (ok != 1) {
+        OPENSSL_cleanse(out.data(), out.size());
         return std::nullopt;
     }
     return out;
 }
 
 namespace {
+
+inline uint32_t load_le32(const uint8_t* p) noexcept {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+           (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+inline void store_le32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+    p[2] = static_cast<uint8_t>(v >> 16);
+    p[3] = static_cast<uint8_t>(v >> 24);
+}
+
+inline uint64_t load_le64(const uint8_t* p) noexcept {
+    return uint64_t(load_le32(p)) | (uint64_t(load_le32(p + 4)) << 32);
+}
+
+inline void store_le64(uint8_t* p, uint64_t v) noexcept {
+    store_le32(p, static_cast<uint32_t>(v));
+    store_le32(p + 4, static_cast<uint32_t>(v >> 32));
+}
 
 int b64_value(char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -59,43 +84,65 @@ int hex_nibble(char c) {
 }  // namespace
 
 std::optional<std::array<uint8_t, kKeySize>> parse_key_b64(const std::string& text) {
-    std::string trimmed;
-    trimmed.reserve(text.size());
+    char trimmed[64];
+    size_t n = 0;
     for (char c : text) {
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
-        trimmed.push_back(c);
+        if (n >= sizeof(trimmed)) {
+            OPENSSL_cleanse(trimmed, sizeof(trimmed));
+            return std::nullopt;
+        }
+        trimmed[n++] = c;
     }
-    if (trimmed.size() == 64) {
+
+    struct TrimCleaner {
+        char (&buf)[64];
+        ~TrimCleaner() { OPENSSL_cleanse(buf, sizeof(buf)); }
+    } trim_cleaner{trimmed};
+
+    if (n == 64) {
         std::array<uint8_t, kKeySize> hex_key{};
-        bool ok = true;
         for (size_t i = 0; i < 32; ++i) {
             int hi = hex_nibble(trimmed[i * 2]);
             int lo = hex_nibble(trimmed[i * 2 + 1]);
             if (hi < 0 || lo < 0) {
-                ok = false;
-                break;
+                OPENSSL_cleanse(hex_key.data(), hex_key.size());
+                return std::nullopt;
             }
             hex_key[i] = static_cast<uint8_t>((hi << 4) | lo);
         }
-        if (ok) return hex_key;
+        return hex_key;
     }
 
-    std::vector<uint8_t> out;
-    int buffer = 0, bits = 0;
-    for (char c : trimmed) {
-        if (c == '=') continue;
-        int value = b64_value(c);
-        if (value < 0) return std::nullopt;
-        buffer = (buffer << 6) | value;
+    // Canonical 32-byte Base64 has 43 data characters and an optional single trailing '='.
+    if (n != 43 && !(n == 44 && trimmed[43] == '=')) {
+        return std::nullopt;
+    }
+
+    std::array<uint8_t, kKeySize> key{};
+    size_t out_idx = 0;
+    uint32_t buffer = 0;
+    int bits = 0;
+    for (size_t i = 0; i < 43; ++i) {
+        int value = b64_value(trimmed[i]);
+        if (value < 0) {
+            OPENSSL_cleanse(key.data(), key.size());
+            OPENSSL_cleanse(&buffer, sizeof(buffer));
+            return std::nullopt;
+        }
+        buffer = (buffer << 6) | static_cast<uint32_t>(value);
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            out.push_back(uint8_t(buffer >> bits));
+            key[out_idx++] = static_cast<uint8_t>((buffer >> bits) & 0xFFu);
         }
     }
-    if (out.size() != 32) return std::nullopt;
-    std::array<uint8_t, kKeySize> key{};
-    std::memcpy(key.data(), out.data(), 32);
+    const bool canonical = (out_idx == kKeySize) && ((buffer & ((1u << bits) - 1u)) == 0);
+    OPENSSL_cleanse(&buffer, sizeof(buffer));
+    if (!canonical) {
+        OPENSSL_cleanse(key.data(), key.size());
+        return std::nullopt;
+    }
     return key;
 }
 
@@ -204,6 +251,7 @@ void blake2s_raw(const uint8_t* data, size_t length,
         counter = 64;
         if (length == 0) {
             blake2s_compress(h, key_block, counter, true);
+            OPENSSL_cleanse(key_block, sizeof(key_block));
             uint8_t full[32];
             for (int i = 0; i < 8; ++i) {
                 full[i * 4] = uint8_t(h[i]);
@@ -212,9 +260,12 @@ void blake2s_raw(const uint8_t* data, size_t length,
                 full[i * 4 + 3] = uint8_t(h[i] >> 24);
             }
             std::memcpy(out, full, dlen);
+            OPENSSL_cleanse(full, sizeof(full));
+            OPENSSL_cleanse(h, sizeof(h));
             return;
         }
         blake2s_compress(h, key_block, counter, false);
+        OPENSSL_cleanse(key_block, sizeof(key_block));
     }
 
     size_t at = 0;
@@ -239,6 +290,11 @@ void blake2s_raw(const uint8_t* data, size_t length,
         full[i * 4 + 3] = uint8_t(h[i] >> 24);
     }
     std::memcpy(out, full, dlen);
+    if (klen > 0) {
+        OPENSSL_cleanse(last, sizeof(last));
+        OPENSSL_cleanse(full, sizeof(full));
+        OPENSSL_cleanse(h, sizeof(h));
+    }
 }
 
 std::array<uint8_t, 32> blake2s_concat(const uint8_t* a, size_t a_len,
@@ -282,6 +338,7 @@ std::array<uint8_t, 32> hmac_blake2s(const uint8_t* key, size_t key_length,
     if (key != nullptr && key_length > 64) {
         auto hashed = blake2s(key, key_length);
         std::memcpy(block_key.data(), hashed.data(), 32);
+        OPENSSL_cleanse(hashed.data(), hashed.size());
     } else if (key != nullptr && key_length > 0) {
         std::memcpy(block_key.data(), key, key_length);
     }
@@ -290,6 +347,7 @@ std::array<uint8_t, 32> hmac_blake2s(const uint8_t* key, size_t key_length,
         inner_key[i] = block_key[i] ^ 0x36;
         outer_key[i] = block_key[i] ^ 0x5C;
     }
+    OPENSSL_cleanse(block_key.data(), block_key.size());
     const size_t len0 = (in0 != nullptr) ? in0_length : 0;
     const size_t len1 = (in1 != nullptr) ? in1_length : 0;
     const size_t inner_total = 64 + len0 + len1;
@@ -300,25 +358,34 @@ std::array<uint8_t, 32> hmac_blake2s(const uint8_t* key, size_t key_length,
         if (len0 > 0) std::memcpy(inner_stack + 64, in0, len0);
         if (len1 > 0) std::memcpy(inner_stack + 64 + len0, in1, len1);
         inner_hash = blake2s(inner_stack, inner_total);
+        OPENSSL_cleanse(inner_stack, sizeof(inner_stack));
     } else {
         std::vector<uint8_t> inner(inner_total);
         std::memcpy(inner.data(), inner_key.data(), 64);
         if (len0 > 0) std::memcpy(inner.data() + 64, in0, len0);
         if (len1 > 0) std::memcpy(inner.data() + 64 + len0, in1, len1);
         inner_hash = blake2s(inner.data(), inner.size());
+        OPENSSL_cleanse(inner.data(), inner.size());
     }
+    OPENSSL_cleanse(inner_key.data(), inner_key.size());
 
     uint8_t outer[96];
     std::memcpy(outer, outer_key.data(), 64);
     std::memcpy(outer + 64, inner_hash.data(), 32);
-    return blake2s(outer, sizeof(outer));
+    OPENSSL_cleanse(outer_key.data(), outer_key.size());
+    OPENSSL_cleanse(inner_hash.data(), inner_hash.size());
+    auto digest = blake2s(outer, sizeof(outer));
+    OPENSSL_cleanse(outer, sizeof(outer));
+    return digest;
 }
 
 std::array<uint8_t, 32> kdf1(const std::array<uint8_t, 32>& key,
                              const uint8_t* input, size_t input_length) {
     auto prk = hmac_blake2s(key.data(), key.size(), input, input_length);
-    return hmac_blake2s(prk.data(), prk.size(),
-                        reinterpret_cast<const uint8_t*>("\x01"), 1);
+    auto out = hmac_blake2s(prk.data(), prk.size(),
+                            reinterpret_cast<const uint8_t*>("\x01"), 1);
+    OPENSSL_cleanse(prk.data(), prk.size());
+    return out;
 }
 
 void kdf2(std::array<uint8_t, 32>& t0, std::array<uint8_t, 32>& t1,
@@ -333,6 +400,10 @@ void kdf2(std::array<uint8_t, 32>& t0, std::array<uint8_t, 32>& t1,
     auto out1 = hmac_blake2s(prk.data(), prk.size(), t01, 33);
     t0 = out0;
     t1 = out1;
+    OPENSSL_cleanse(prk.data(), prk.size());
+    OPENSSL_cleanse(out0.data(), out0.size());
+    OPENSSL_cleanse(out1.data(), out1.size());
+    OPENSSL_cleanse(t01, sizeof(t01));
 }
 
 void kdf3(std::array<uint8_t, 32>& t0, std::array<uint8_t, 32>& t1,
@@ -352,6 +423,12 @@ void kdf3(std::array<uint8_t, 32>& t0, std::array<uint8_t, 32>& t1,
     t0 = out0;
     t1 = out1;
     t2 = out2;
+    OPENSSL_cleanse(prk.data(), prk.size());
+    OPENSSL_cleanse(out0.data(), out0.size());
+    OPENSSL_cleanse(out1.data(), out1.size());
+    OPENSSL_cleanse(out2.data(), out2.size());
+    OPENSSL_cleanse(t01, sizeof(t01));
+    OPENSSL_cleanse(t12, sizeof(t12));
 }
 
 // --------------------------------------------------------------- AEAD -----
@@ -756,6 +833,7 @@ std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
     EVP_AEAD_CTX ctx;
     if (EVP_AEAD_CTX_init(&ctx, EVP_aead_xchacha20_poly1305(),
                           key.data(), key.size(), kTagSize, nullptr) != 1) {
+        OPENSSL_cleanse(key.data(), key.size());
         return std::nullopt;
     }
     std::array<uint8_t, 16> cookie{};
@@ -768,6 +846,7 @@ std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
     EVP_AEAD_CTX_cleanup(&ctx);
     OPENSSL_cleanse(key.data(), key.size());
     if (ok != 1 || out_len != cookie.size()) {
+        OPENSSL_cleanse(cookie.data(), cookie.size());
         return std::nullopt;
     }
     return cookie;
@@ -853,13 +932,35 @@ std::optional<std::vector<uint8_t>> initiate_handshake(
     uint32_t local_index,
     InitiatorHandshake& out_state) {
     PrivateKey eph_priv{};
+    std::array<uint8_t, 32> ck{};
+    std::array<uint8_t, 32> key{};
+    std::array<uint8_t, 12> ts{};
+    std::optional<std::array<uint8_t, kKeySize>> ss_er;
+    std::optional<std::array<uint8_t, kKeySize>> ss_sr;
+    struct SecretCleaner {
+        PrivateKey& eph;
+        std::array<uint8_t, 32>& ck;
+        std::array<uint8_t, 32>& key;
+        std::array<uint8_t, 12>& ts;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_er;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_sr;
+        ~SecretCleaner() {
+            OPENSSL_cleanse(eph.bytes.data(), eph.bytes.size());
+            OPENSSL_cleanse(ck.data(), ck.size());
+            OPENSSL_cleanse(key.data(), key.size());
+            OPENSSL_cleanse(ts.data(), ts.size());
+            if (ss_er) OPENSSL_cleanse(ss_er->data(), ss_er->size());
+            if (ss_sr) OPENSSL_cleanse(ss_sr->data(), ss_sr->size());
+        }
+    } cleaner{eph_priv, ck, key, ts, ss_er, ss_sr};
+
     if (RAND_bytes(eph_priv.bytes.data(), eph_priv.bytes.size()) != 1) {
         return std::nullopt;
     }
     PublicKey local_public = public_of(local_private);
     PublicKey eph_pub = public_of(eph_priv);
 
-    auto ck = initial_chain_key();
+    ck = initial_chain_key();
     auto init_h = initial_chain_hash();
     auto h = blake2s_concat(init_h.data(), init_h.size(),
                             peer_public.bytes.data(), peer_public.bytes.size());
@@ -869,9 +970,8 @@ std::optional<std::vector<uint8_t>> initiate_handshake(
     ck = kdf1(ck, eph_pub.bytes.data(), eph_pub.bytes.size());
 
     // es -> mixKey & encrypt static public
-    auto ss_er = x25519(eph_priv, peer_public);
+    ss_er = x25519(eph_priv, peer_public);
     if (!ss_er.has_value()) return std::nullopt;
-    std::array<uint8_t, 32> key{};
     kdf2(ck, key, ck, ss_er->data(), ss_er->size());
 
     std::vector<uint8_t> enc_static_vec;
@@ -883,11 +983,11 @@ std::optional<std::vector<uint8_t>> initiate_handshake(
     h = blake2s_concat(h.data(), h.size(), enc_static_vec.data(), enc_static_vec.size());
 
     // ss -> mixKey & encrypt TAI64N timestamp
-    auto ss_sr = x25519(local_private, peer_public);
+    ss_sr = x25519(local_private, peer_public);
     if (!ss_sr.has_value()) return std::nullopt;
     kdf2(ck, key, ck, ss_sr->data(), ss_sr->size());
 
-    auto ts = tai64n_now();
+    ts = tai64n_now();
     std::vector<uint8_t> enc_ts_vec;
     if (!aead_seal_counter(key, 0, ts.data(), ts.size(),
                            h.data(), h.size(), enc_ts_vec) ||
@@ -935,34 +1035,53 @@ std::optional<CompletedSession> complete_handshake(
         return std::nullopt;
     }
 
+    std::array<uint8_t, 32> ck{};
+    std::array<uint8_t, 32> tau{};
+    std::array<uint8_t, 32> key{};
+    std::optional<std::array<uint8_t, kKeySize>> ss_ee;
+    std::optional<std::array<uint8_t, kKeySize>> ss_se;
+    struct SecretCleaner {
+        std::array<uint8_t, 32>& ck;
+        std::array<uint8_t, 32>& tau;
+        std::array<uint8_t, 32>& key;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_ee;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_se;
+        ~SecretCleaner() {
+            OPENSSL_cleanse(ck.data(), ck.size());
+            OPENSSL_cleanse(tau.data(), tau.size());
+            OPENSSL_cleanse(key.data(), key.size());
+            if (ss_ee) OPENSSL_cleanse(ss_ee->data(), ss_ee->size());
+            if (ss_se) OPENSSL_cleanse(ss_se->data(), ss_se->size());
+        }
+    } cleaner{ck, tau, key, ss_ee, ss_se};
+
     // e
     auto h = blake2s_concat(state.hash.data(), state.hash.size(),
                             resp->ephemeral.bytes.data(), resp->ephemeral.bytes.size());
-    auto ck = kdf1(state.chaining_key,
-                   resp->ephemeral.bytes.data(), resp->ephemeral.bytes.size());
+    ck = kdf1(state.chaining_key,
+              resp->ephemeral.bytes.data(), resp->ephemeral.bytes.size());
 
     // ee
-    auto ss_ee = x25519(state.ephemeral_private, resp->ephemeral);
+    ss_ee = x25519(state.ephemeral_private, resp->ephemeral);
     if (!ss_ee.has_value()) return std::nullopt;
     ck = kdf1(ck, ss_ee->data(), ss_ee->size());
 
     // se
-    auto ss_se = x25519(state.static_private, resp->ephemeral);
+    ss_se = x25519(state.static_private, resp->ephemeral);
     if (!ss_se.has_value()) return std::nullopt;
     ck = kdf1(ck, ss_se->data(), ss_se->size());
 
     // psk
-    std::array<uint8_t, 32> tau{}, key{};
     kdf3(ck, tau, key, ck, state.psk.data(), state.psk.size());
     h = blake2s_concat(h.data(), h.size(), tau.data(), tau.size());
 
-    auto open_zero_nonce = [](const std::array<uint8_t, 32>& key,
+    auto open_zero_nonce = [](const std::array<uint8_t, 32>& aead_key,
                               const uint8_t* ct, size_t ct_len,
                               const uint8_t* ad, size_t ad_len,
                               uint8_t* pt, size_t pt_cap, size_t& out_len) -> bool {
         uint8_t nonce[12]{};
         EVP_AEAD_CTX ctx;
-        if (EVP_AEAD_CTX_init(&ctx, EVP_aead_chacha20_poly1305(), key.data(), key.size(),
+        if (EVP_AEAD_CTX_init(&ctx, EVP_aead_chacha20_poly1305(), aead_key.data(), aead_key.size(),
                               kTagSize, nullptr) != 1) {
             return false;
         }
@@ -987,7 +1106,10 @@ std::optional<CompletedSession> complete_handshake(
     kdf2(out.keys.send_key, out.keys.recv_key, ck, nullptr, 0);
     out.keys.send_counter = 0;
     out.keys.recv_counter = 0;
-    if (!out.keys.init_aead()) return std::nullopt;
+    if (!out.keys.init_aead()) {
+        out.keys.cleanse();
+        return std::nullopt;
+    }
     return out;
 }
 
@@ -999,14 +1121,30 @@ std::optional<ParsedInitiation> verify_and_extract_peer(
     auto msg = MessageInitiation::unmarshal(init_wire, init_len);
     if (!msg.has_value()) return std::nullopt;
 
-    // Verify MAC1 before doing X25519 DH!
     auto my_m1_key = mac1_key_for(responder_public);
     auto expected_m1 = mac1(my_m1_key, init_wire, kInitiationSize - 32);
     if (CRYPTO_memcmp(expected_m1.data(), msg->mac1_bytes.data(), 16) != 0) {
         return std::nullopt;
     }
 
-    auto ck = initial_chain_key();
+    std::array<uint8_t, 32> ck{};
+    std::array<uint8_t, 32> key{};
+    std::optional<std::array<uint8_t, kKeySize>> ss_er;
+    uint8_t peer_pub_buf[32]{};
+    struct SecretCleaner {
+        std::array<uint8_t, 32>& ck;
+        std::array<uint8_t, 32>& key;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_er;
+        uint8_t (&peer_pub_buf)[32];
+        ~SecretCleaner() {
+            OPENSSL_cleanse(ck.data(), ck.size());
+            OPENSSL_cleanse(key.data(), key.size());
+            if (ss_er) OPENSSL_cleanse(ss_er->data(), ss_er->size());
+            OPENSSL_cleanse(peer_pub_buf, sizeof(peer_pub_buf));
+        }
+    } cleaner{ck, key, ss_er, peer_pub_buf};
+
+    ck = initial_chain_key();
     auto init_h = initial_chain_hash();
     auto h = blake2s_concat(init_h.data(), init_h.size(),
                             responder_public.bytes.data(), responder_public.bytes.size());
@@ -1017,12 +1155,10 @@ std::optional<ParsedInitiation> verify_and_extract_peer(
     ck = kdf1(ck, msg->ephemeral.bytes.data(), msg->ephemeral.bytes.size());
 
     // es
-    auto ss_er = x25519(responder_private, msg->ephemeral);
+    ss_er = x25519(responder_private, msg->ephemeral);
     if (!ss_er.has_value()) return std::nullopt;
-    std::array<uint8_t, 32> key{};
     kdf2(ck, key, ck, ss_er->data(), ss_er->size());
 
-    uint8_t peer_pub_buf[32]{};
     size_t peer_pub_len = 0;
     uint8_t zero_nonce[12]{};
     EVP_AEAD_CTX ctx;
@@ -1055,16 +1191,42 @@ std::optional<ResponderAccepted> respond_handshake(
     const std::array<uint8_t, 32>& preshared_key,
     const std::optional<std::array<uint8_t, 12>>& last_tai64n,
     uint32_t responder_index) {
-    auto ck = parsed.chaining_key;
+    PrivateKey eph_priv{};
+    std::array<uint8_t, 32> ck = parsed.chaining_key;
+    std::array<uint8_t, 32> tau{};
+    std::array<uint8_t, 32> key{};
+    std::array<uint8_t, 12> ts{};
+    std::optional<std::array<uint8_t, kKeySize>> ss_sr;
+    std::optional<std::array<uint8_t, kKeySize>> ss_ee;
+    std::optional<std::array<uint8_t, kKeySize>> ss_se;
+    struct SecretCleaner {
+        PrivateKey& eph;
+        std::array<uint8_t, 32>& ck;
+        std::array<uint8_t, 32>& tau;
+        std::array<uint8_t, 32>& key;
+        std::array<uint8_t, 12>& ts;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_sr;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_ee;
+        std::optional<std::array<uint8_t, kKeySize>>& ss_se;
+        ~SecretCleaner() {
+            OPENSSL_cleanse(eph.bytes.data(), eph.bytes.size());
+            OPENSSL_cleanse(ck.data(), ck.size());
+            OPENSSL_cleanse(tau.data(), tau.size());
+            OPENSSL_cleanse(key.data(), key.size());
+            OPENSSL_cleanse(ts.data(), ts.size());
+            if (ss_sr) OPENSSL_cleanse(ss_sr->data(), ss_sr->size());
+            if (ss_ee) OPENSSL_cleanse(ss_ee->data(), ss_ee->size());
+            if (ss_se) OPENSSL_cleanse(ss_se->data(), ss_se->size());
+        }
+    } cleaner{eph_priv, ck, tau, key, ts, ss_sr, ss_ee, ss_se};
+
     auto h = parsed.hash;
 
     // ss -> decrypt timestamp
-    auto ss_sr = x25519(responder_private, parsed.initiator_static);
+    ss_sr = x25519(responder_private, parsed.initiator_static);
     if (!ss_sr.has_value()) return std::nullopt;
-    std::array<uint8_t, 32> key{};
     kdf2(ck, key, ck, ss_sr->data(), ss_sr->size());
 
-    std::array<uint8_t, 12> ts{};
     size_t ts_len = 0;
     uint8_t zero_nonce[12]{};
     {
@@ -1090,8 +1252,6 @@ std::optional<ResponderAccepted> respond_handshake(
     h = blake2s_concat(h.data(), h.size(),
                        parsed.msg.enc_timestamp.data(), parsed.msg.enc_timestamp.size());
 
-    // Now build Type 2 Handshake Response
-    PrivateKey eph_priv{};
     if (RAND_bytes(eph_priv.bytes.data(), eph_priv.bytes.size()) != 1) {
         return std::nullopt;
     }
@@ -1102,17 +1262,16 @@ std::optional<ResponderAccepted> respond_handshake(
     ck = kdf1(ck, eph_pub.bytes.data(), eph_pub.bytes.size());
 
     // ee
-    auto ss_ee = x25519(eph_priv, parsed.msg.ephemeral);
+    ss_ee = x25519(eph_priv, parsed.msg.ephemeral);
     if (!ss_ee.has_value()) return std::nullopt;
     ck = kdf1(ck, ss_ee->data(), ss_ee->size());
 
     // se
-    auto ss_se = x25519(eph_priv, parsed.initiator_static);
+    ss_se = x25519(eph_priv, parsed.initiator_static);
     if (!ss_se.has_value()) return std::nullopt;
     ck = kdf1(ck, ss_se->data(), ss_se->size());
 
     // psk
-    std::array<uint8_t, 32> tau{};
     kdf3(ck, tau, key, ck, preshared_key.data(), preshared_key.size());
     h = blake2s_concat(h.data(), h.size(), tau.data(), tau.size());
 
@@ -1142,7 +1301,7 @@ std::optional<ResponderAccepted> respond_handshake(
     std::memcpy(wire.data() + kResponseSize - 32, m1.data(), 16);
     std::memset(wire.data() + kResponseSize - 16, 0, 16);
 
-    // Transport keys: KDF2(ck, "") -> (t_i_to_r, t_r_to_i); Responder receives t0, sends t1!
+    // Transport keys: KDF2(ck, "") -> (t_i_to_r, t_r_to_i); Responder receives t0, sends t1.
     ResponderAccepted out;
     out.response_wire = std::move(wire);
     out.tai64n = ts;
@@ -1151,7 +1310,10 @@ std::optional<ResponderAccepted> respond_handshake(
     kdf2(out.session.keys.recv_key, out.session.keys.send_key, ck, nullptr, 0);
     out.session.keys.send_counter = 0;
     out.session.keys.recv_counter = 0;
-    if (!out.session.keys.init_aead()) return std::nullopt;
+    if (!out.session.keys.init_aead()) {
+        out.session.keys.cleanse();
+        return std::nullopt;
+    }
     return out;
 }
 
@@ -1179,14 +1341,14 @@ std::span<uint8_t> seal_transport_packet_direct(
     }
 
     const size_t total_len = kTransportHeaderSize + padded_len + kTagSize;
-    if (dst_cap < total_len) return {};
+    if (dst == nullptr || dst_cap < total_len) return {};
 
     dst[0] = 4;
     dst[1] = 0;
     dst[2] = 0;
     dst[3] = 0;
-    std::memcpy(dst + 4, &peer_index, 4);
-    std::memcpy(dst + 8, &counter, 8);
+    store_le32(dst + 4, peer_index);
+    store_le64(dst + 8, counter);
 
     uint8_t* body = dst + kTransportHeaderSize;
     static constexpr uint8_t kZeroPad[16]{};
@@ -1229,12 +1391,10 @@ bool open_transport_packet_direct(
     if (wire == nullptr || wire_len < kMinTransportSize) return false;
     if (wire[0] != 4 || wire[1] != 0 || wire[2] != 0 || wire[3] != 0) return false;
 
-    uint32_t receiver_idx = 0;
-    std::memcpy(&receiver_idx, wire + 4, 4);
+    const uint32_t receiver_idx = load_le32(wire + 4);
     if (receiver_idx != expected_local_index) return false;
 
-    uint64_t counter = 0;
-    std::memcpy(&counter, wire + 8, 8);
+    const uint64_t counter = load_le64(wire + 8);
     if (!replay.will_accept(counter)) return false;
 
     const size_t pt_len = wire_len - kTransportHeaderSize - kTagSize;

@@ -132,11 +132,11 @@ UdpReceiver::UdpReceiver(uint16_t mtu) {
 
 #ifdef __linux__
 std::span<uint8_t> TxBatch::prepare(int out_fd, size_t need) {
-    const size_t capacity = std::max(kBufCap, need);
-    if (buf.capacity() < capacity) buf.ensure_capacity(capacity, used);
     if ((fd >= 0 && fd != out_fd) || count >= kMaxPackets || used + need > buf.capacity()) {
         flush();
     }
+    const size_t capacity = std::max(kBufCap, need);
+    if (buf.capacity() < capacity) buf.ensure_capacity(capacity, used);
     return {buf.data() + used, buf.capacity() - used};
 }
 
@@ -158,10 +158,11 @@ void TxBatch::flush() noexcept {
         return;
     }
     iovec iovs[kMaxPackets];
-    mmsghdr msgs[kMaxPackets]{};
+    mmsghdr msgs[kMaxPackets];
     for (size_t i = 0; i < count; ++i) {
         iovs[i].iov_base = buf.data() + offsets[i];
         iovs[i].iov_len = lens[i];
+        msgs[i] = {};
         msgs[i].msg_hdr.msg_name = &eps[i].sa;
         msgs[i].msg_hdr.msg_namelen = ep_lens[i];
         msgs[i].msg_hdr.msg_iov = &iovs[i];
@@ -171,11 +172,17 @@ void TxBatch::flush() noexcept {
     while (sent < count) {
         int rc = ::sendmmsg(fd, msgs + sent,
                             static_cast<unsigned int>(count - sent), MSG_DONTWAIT);
-        if (rc <= 0) {
-            if (rc < 0 && errno == EINTR) continue;
+        if (rc > 0) {
+            sent += static_cast<size_t>(rc);
+            continue;
+        }
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                       errno == ENOBUFS || errno == EBADF)) {
             break;
         }
-        sent += static_cast<size_t>(rc);
+        // Skip a single destination-rejected datagram so remaining peers in the batch proceed.
+        ++sent;
     }
     count = 0;
     used = 0;

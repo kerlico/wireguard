@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <mutex>
 #include <span>
 #ifdef __linux__
@@ -78,7 +79,10 @@ public:
     bool drain(int fd, Consume&& consume) {
         if (fd < 0) return false;
 #ifdef __linux__
-        const int got = ::recvmmsg(fd, messages_.data(), kBatchSize, MSG_DONTWAIT, nullptr);
+        int got = 0;
+        do {
+            got = ::recvmmsg(fd, messages_.data(), kBatchSize, MSG_DONTWAIT, nullptr);
+        } while (got < 0 && errno == EINTR);
         if (got <= 0) return false;
         for (int i = 0; i < got; ++i) {
             auto& msg = messages_[i];
@@ -94,10 +98,15 @@ public:
         for (unsigned i = 0; i < kBatchSize; ++i) {
             sockaddr_storage from{};
             socklen_t len = sizeof(from);
-            const ssize_t n = ::recvfrom(fd, buffer_.data(), buffer_.capacity(), 0,
-                                         reinterpret_cast<sockaddr*>(&from), &len);
-            if (n <= 0) return false;
-            consume(buffer_.data(), static_cast<size_t>(n), from, len);
+            ssize_t n = 0;
+            do {
+                n = ::recvfrom(fd, buffer_.data(), buffer_.capacity(), MSG_DONTWAIT,
+                               reinterpret_cast<sockaddr*>(&from), &len);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) return false;
+            if (n > 0) {
+                consume(buffer_.data(), static_cast<size_t>(n), from, len);
+            }
         }
         return true;
 #endif

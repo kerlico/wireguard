@@ -112,6 +112,10 @@ struct WgInbound::Impl {
         std::shared_ptr<PeerSession> pending_session;
         std::shared_ptr<PeerSession> previous_session;
         std::atomic<bool> revoked{false};
+
+        ~PeerEntry() {
+            OPENSSL_cleanse(psk.data(), psk.size());
+        }
     };
 
     struct PublishedPeer {
@@ -344,6 +348,8 @@ struct WgInbound::Impl {
             stack_->close_all();
         }
         worker_reaper_.join_all();
+        // Fence all in-flight StackCore callbacks before closing udp_fd_ or cleansing keys.
+        stack_.reset();
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);
             for (auto& [email, peer] : peers_by_email_) {
@@ -353,6 +359,9 @@ struct WgInbound::Impl {
                 peer->previous_session.reset();
             }
             sessions_by_index_.clear();
+            peers_by_pubkey_.clear();
+            peers_by_id_.clear();
+            peers_by_email_.clear();
             publish_snapshot_locked();
         }
         rx_snap_.reset();
@@ -362,6 +371,8 @@ struct WgInbound::Impl {
         rx_tx_mru_peer_ = nullptr;
         rx_tx_mru_sess_ = nullptr;
         OPENSSL_cleanse(server_private_.bytes.data(), server_private_.bytes.size());
+        OPENSSL_cleanse(server_mac1_key_.data(), server_mac1_key_.size());
+        OPENSSL_cleanse(server_cookie_key_.data(), server_cookie_key_.size());
         OPENSSL_cleanse(cookie_secret_.data(), cookie_secret_.size());
         if (udp_fd_ >= 0) {
             ::close(udp_fd_);
@@ -382,12 +393,22 @@ struct WgInbound::Impl {
 
     bool listen(const std::string& address, uint16_t port,
                 const std::string& private_key_b64, uint16_t mtu) {
-        if (udp_fd_ >= 0 || mtu < 576 || mtu > 65472) return false;
+        if (udp_fd_ >= 0 || mtu < 576 || mtu > 65472 || !stack_) return false;
+
+        wg::ResolvedEndpoint bind_ep{};
+        if (!wg::parse_ip_endpoint(address, port, bind_ep)) return false;
 
         auto parsed_priv = wg::parse_key_b64(private_key_b64);
         if (!parsed_priv.has_value()) return false;
+        wg::PrivateKey priv{*parsed_priv};
+        OPENSSL_cleanse(parsed_priv->data(), parsed_priv->size());
+        struct PrivCleaner {
+            wg::PrivateKey& key;
+            ~PrivCleaner() { OPENSSL_cleanse(key.bytes.data(), key.bytes.size()); }
+        } priv_cleaner{priv};
+
         bool all_zero = true;
-        for (uint8_t b : *parsed_priv) {
+        for (uint8_t b : priv.bytes) {
             if (b != 0) {
                 all_zero = false;
                 break;
@@ -395,14 +416,72 @@ struct WgInbound::Impl {
         }
         if (all_zero) return false;
 
-        wg::PrivateKey priv{*parsed_priv};
         wg::PublicKey pub = wg::public_of(priv);
 
-        // Reject if any pre-added peer has the exact same public key as the server.
+        // Reject if any pre-added peer matches the server key or is a low-order X25519 point.
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);
             if (peers_by_pubkey_.find(pub) != peers_by_pubkey_.end()) {
                 return false;
+            }
+            for (const auto& [peer_pub, _] : peers_by_pubkey_) {
+                auto shared = wg::x25519(priv, peer_pub);
+                if (!shared.has_value()) return false;
+                OPENSSL_cleanse(shared->data(), shared->size());
+            }
+        }
+
+        int fd = ::socket(bind_ep.family, SOCK_DGRAM, 0);
+        if (fd < 0) return false;
+        wg::set_nosigpipe(fd);
+
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind_ep.family == AF_INET6) {
+            if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0) {
+                ::close(fd);
+                return false;
+            }
+        }
+
+        wg::set_udp_socket_buffers(fd);
+
+        if (::bind(fd, &bind_ep.addr.sa, bind_ep.len) != 0) {
+            ::close(fd);
+            return false;
+        }
+
+        uint16_t actual_port = 0;
+        sockaddr_storage actual_ss{};
+        socklen_t actual_len = sizeof(actual_ss);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&actual_ss), &actual_len) == 0) {
+            if (actual_ss.ss_family == AF_INET) {
+                actual_port = ntohs(reinterpret_cast<sockaddr_in*>(&actual_ss)->sin_port);
+            } else if (actual_ss.ss_family == AF_INET6) {
+                actual_port = ntohs(reinterpret_cast<sockaddr_in6*>(&actual_ss)->sin6_port);
+            }
+        }
+
+        if (!wg::set_nonblocking(fd) || !wakeup_.open()) {
+            ::close(fd);
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            if (peers_by_pubkey_.find(pub) != peers_by_pubkey_.end()) {
+                wakeup_.reset();
+                ::close(fd);
+                return false;
+            }
+            for (const auto& [peer_pub, _] : peers_by_pubkey_) {
+                auto shared = wg::x25519(priv, peer_pub);
+                if (!shared.has_value()) {
+                    wakeup_.reset();
+                    ::close(fd);
+                    return false;
+                }
+                OPENSSL_cleanse(shared->data(), shared->size());
             }
             server_private_ = priv;
             server_public_ = pub;
@@ -413,73 +492,17 @@ struct WgInbound::Impl {
 
         mtu_ = mtu;
         stack_->set_mtu(mtu_);
-
-        sockaddr_storage bind_ss{};
-        socklen_t bind_len = 0;
-        int family = 0;
-
-        std::string bind_host = address;
-        if (bind_host.size() >= 2 && bind_host.front() == '[' && bind_host.back() == ']') {
-            bind_host = bind_host.substr(1, bind_host.size() - 2);
-        }
-
-        in_addr v4{};
-        in6_addr v6{};
-        if (::inet_pton(AF_INET, bind_host.c_str(), &v4) == 1) {
-            family = AF_INET;
-            auto* sin = reinterpret_cast<sockaddr_in*>(&bind_ss);
-            sin->sin_family = AF_INET;
-            sin->sin_addr = v4;
-            sin->sin_port = htons(port);
-            bind_len = sizeof(sockaddr_in);
-        } else if (::inet_pton(AF_INET6, bind_host.c_str(), &v6) == 1) {
-            family = AF_INET6;
-            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&bind_ss);
-            sin6->sin6_family = AF_INET6;
-            sin6->sin6_addr = v6;
-            sin6->sin6_port = htons(port);
-            bind_len = sizeof(sockaddr_in6);
-        } else {
-            return false;
-        }
-
-        int fd = ::socket(family, SOCK_DGRAM, 0);
-        if (fd < 0) return false;
-        wg::set_nosigpipe(fd);
-
-        int one = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (family == AF_INET6) {
-            if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0) {
-                ::close(fd);
-                return false;
-            }
-        }
-
-        wg::set_udp_socket_buffers(fd);
-
-        if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_ss), bind_len) != 0) {
-            ::close(fd);
-            return false;
-        }
-
-        sockaddr_storage actual_ss{};
-        socklen_t actual_len = sizeof(actual_ss);
-        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&actual_ss), &actual_len) == 0) {
-            if (actual_ss.ss_family == AF_INET) {
-                bound_port_ = ntohs(reinterpret_cast<sockaddr_in*>(&actual_ss)->sin_port);
-            } else if (actual_ss.ss_family == AF_INET6) {
-                bound_port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&actual_ss)->sin6_port);
-            }
-        }
-
-        if (!wg::set_nonblocking(fd) || !wakeup_.open()) {
-            ::close(fd);
-            return false;
-        }
-
+        bound_port_ = actual_port;
         udp_fd_ = fd;
-        serve_thread_ = CompactThread([this]() { serve_loop(); });
+        try {
+            serve_thread_ = CompactThread([this]() { serve_loop(); });
+        } catch (...) {
+            udp_fd_ = -1;
+            bound_port_ = 0;
+            wakeup_.reset();
+            ::close(fd);
+            return false;
+        }
         return true;
     }
 
@@ -490,10 +513,15 @@ struct WgInbound::Impl {
         wg::PublicKey pub{*pub_bytes};
 
         std::array<uint8_t, 32> psk{};
+        struct PskCleaner {
+            std::array<uint8_t, 32>& key;
+            ~PskCleaner() { OPENSSL_cleanse(key.data(), key.size()); }
+        } psk_cleaner{psk};
         if (!account.preshared_key.empty()) {
             auto psk_bytes = wg::parse_key_b64(account.preshared_key);
             if (!psk_bytes.has_value()) return false;
             psk = *psk_bytes;
+            OPENSSL_cleanse(psk_bytes->data(), psk_bytes->size());
         }
 
         std::vector<wg::stack::IpCidr> cidrs;
@@ -509,7 +537,9 @@ struct WgInbound::Impl {
         std::lock_guard<std::mutex> lock(peers_mutex_);
         if (has_server_key_) {
             if (pub == server_public_) return false;
-            if (!wg::x25519(server_private_, pub).has_value()) return false;
+            auto shared = wg::x25519(server_private_, pub);
+            if (!shared.has_value()) return false;
+            OPENSSL_cleanse(shared->data(), shared->size());
         }
         if (peers_by_email_.find(account.email) != peers_by_email_.end()) return false;
         if (peers_by_pubkey_.find(pub) != peers_by_pubkey_.end()) return false;
@@ -605,7 +635,7 @@ struct WgInbound::Impl {
         auto last_tick = std::chrono::steady_clock::now();
         bool drain_more = false;
 
-        while (!stopping_.load(std::memory_order_relaxed)) {
+        while (!stopping_.load(std::memory_order_acquire)) {
             if (pending_reap_.exchange(0, std::memory_order_acq_rel) > 0) {
                 worker_reaper_.reap_finished();
             }
@@ -639,12 +669,12 @@ struct WgInbound::Impl {
                 pfds[1].events = POLLIN;
 
                 int rc = ::poll(pfds, 2, timeout_ms);
-                if (stopping_.load(std::memory_order_relaxed)) break;
+                if (stopping_.load(std::memory_order_acquire)) break;
 
                 if (rc > 0 && (pfds[1].revents & POLLIN)) {
                     wakeup_.drain();
                     refresh_rx_snapshot();
-                    if (stopping_.load(std::memory_order_relaxed)) break;
+                    if (stopping_.load(std::memory_order_acquire)) break;
                 }
 
                 if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -716,6 +746,12 @@ struct WgInbound::Impl {
                              const sockaddr_storage& from, socklen_t from_len,
                              std::chrono::steady_clock::time_point now) {
         if (len < 4) return;
+        const bool addr_ok =
+            (from.ss_family == AF_INET &&
+             from_len >= static_cast<socklen_t>(sizeof(sockaddr_in))) ||
+            (from.ss_family == AF_INET6 &&
+             from_len >= static_cast<socklen_t>(sizeof(sockaddr_in6)));
+        if (!addr_ok) return;
         uint8_t msg_type = data[0];
         if (msg_type == 1 && len == wg::kInitiationSize) {
             handle_handshake_initiation(data, len, from, from_len, now);
@@ -759,6 +795,10 @@ struct WgInbound::Impl {
 
         auto parsed = wg::verify_and_extract_peer(server_private_, server_public_, data, len);
         if (!parsed.has_value()) return;
+        struct ParsedCleaner {
+            wg::ParsedInitiation& p;
+            ~ParsedCleaner() { OPENSSL_cleanse(p.chaining_key.data(), p.chaining_key.size()); }
+        } parsed_cleaner{*parsed};
 
         // Snapshot peer metadata under peers_mutex_, run X25519 DH unlocked, then re-verify.
         std::shared_ptr<PeerEntry> peer;
@@ -849,8 +889,8 @@ struct WgInbound::Impl {
     void handle_transport_data(uint8_t* data, size_t len,
                                const sockaddr_storage& from, socklen_t from_len,
                                std::chrono::steady_clock::time_point now) {
-        uint32_t receiver_idx = 0;
-        std::memcpy(&receiver_idx, data + 4, 4);
+        const uint32_t receiver_idx = uint32_t(data[4]) | (uint32_t(data[5]) << 8) |
+                                      (uint32_t(data[6]) << 16) | (uint32_t(data[7]) << 24);
         const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
 
         const PeerSnapshot* snap = refresh_rx_snapshot();
@@ -890,6 +930,7 @@ struct WgInbound::Impl {
                 auto confirmed = peer->pending_session;
                 if (peer->previous_session && peer->previous_session != peer->active_session) {
                     sessions_by_index_.erase(peer->previous_session->local_index);
+                    peer->previous_session.reset();
                 }
                 if (peer->active_session && peer->active_session != confirmed) {
                     peer->previous_session = std::move(peer->active_session);
@@ -907,7 +948,7 @@ struct WgInbound::Impl {
                 peer->rx_cached_ep.v4.sin_port != sin->sin_port ||
                 peer->rx_cached_ep.v4.sin_addr.s_addr != sin->sin_addr.s_addr) {
                 peer->rx_cached_ep.v4 = *sin;
-                peer->rx_cached_ep_len = from_len ? from_len : sizeof(sockaddr_in);
+                peer->rx_cached_ep_len = sizeof(sockaddr_in);
                 peer->rx_cached_ep_valid = true;
             }
         } else if (from.ss_family == AF_INET6) {
@@ -917,7 +958,7 @@ struct WgInbound::Impl {
                 peer->rx_cached_ep.v6.sin6_scope_id != sin6->sin6_scope_id ||
                 std::memcmp(&peer->rx_cached_ep.v6.sin6_addr, &sin6->sin6_addr, 16) != 0) {
                 peer->rx_cached_ep.v6 = *sin6;
-                peer->rx_cached_ep_len = from_len ? from_len : sizeof(sockaddr_in6);
+                peer->rx_cached_ep_len = sizeof(sockaddr_in6);
                 peer->rx_cached_ep_valid = true;
             }
         }
