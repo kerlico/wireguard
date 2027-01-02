@@ -94,10 +94,12 @@ void set_nosigpipe(int fd) {
 }
 
 void set_udp_socket_buffers(int fd) {
-    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    for (int sz : {16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024,
+                   2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
         if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
     }
-    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    for (int sz : {16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024,
+                   2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
         if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
     }
 }

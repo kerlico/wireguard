@@ -8,6 +8,8 @@
 
 落地拨号器 `make_wg_landing` 支持 Cloudflare WARP 的 `reserved` 字节。WireGuard 不支持 TCP 承载。对端漫游时更新其端点，不为每个地址单独保留绑定状态。
 
+`make_wg_peer_link` 将同一标准 `Noise_IKpsk2` UDP 协议接入 Kerlico BGP 组网的 `PeerLink`（`links.<name>.protocol: "wireguard"` 或 `"wg"`）。业务报文直接以类型 4 传输数据报穿过隧道，无外层 TCP 封装；链路的 `BgpByteChannel` 运行在同一隧道内的 RFC 3927 链路本地 TCP 连接（`169.254.254.1` ↔ `169.254.254.2`，端口 `179`）上，角色由双方静态公钥字节序确定性分配。
+
 ## 2. 互操作性
 
 报文格式参考 wireguard-go 的 `device/noise-{protocol,helpers,types}.go`。`tests/wg.cpp` 使用 RFC 7693 测试向量验证 BLAKE2s，并检查 HMAC、KDF、TAI64N 和消息编解码往返。`tests/inbound.cpp` 将本模块的落地端与入站端连接起来，覆盖 ICMPv4 和撤销操作。测试未指定或运行某个 wireguard-go 发行版本。
@@ -51,11 +53,12 @@ flowchart TB
 | `src/wg.cpp/.hpp` | Noise 握手、KDF、自行实现的 BLAKE2s（RFC 7693）、传输层 AEAD、防重放窗口和 `WgPeerAccount` |
 | `src/inbound.cpp` | `WgInbound` 负责 UDP 监听、握手、对端表和内层报文分发 |
 | `src/landing.cpp` | `make_wg_landing` 创建客户端 Noise_IKpsk2 拨号器 |
+| `src/peer_link.cpp/.hpp` | `WgPeerLink` 实现标准 WireGuard UDP `PeerLink`（`dial`/`listen`/`both`）、`PeerLinkTxWave` `sendmmsg` 批量发送及隧道内链路本地 BGP TCP 通道（`169.254.254.{1,2}:179`） |
 | `src/udp_io.cpp/.hpp` | `LandingSockets` 在 `session_mutex_` 保护下为每个地址族按需打开一个非阻塞 UDP 套接字。发布新描述符后唤醒 I/O 线程。I/O 与 DNS 线程退出且 IP 栈关闭所有流后，隧道再关闭两个套接字。 |
 | `src/udp_io.cpp/.hpp` | 两种角色共用的 `UdpReceiver` 和 Linux 专用的 `TxBatch`。各接收线程独占自己的缓冲区。若无法切换到非阻塞模式，入站和落地端都会关闭套接字。`IoWakeup` 在两次轮询间排空通知，读取线程退出后才释放管道。 |
 | `src/endpoint.cpp/.hpp` | 解析 IP 字面量和带作用域的地址、检查候选端点、读写 `EndpointSnapshot`。只有入站读取线程更新 `AtomicEndpoint`，`LandingAtomicEndpoint` 则将并发写入串行化。 |
 | `src/ip_stack.hpp` | 将 SDK 的 `kerlico/ip_stack` 映射到 `kerlico::wg::stack` |
-| `src/module.cpp` | `kerlico::modules::wireguard()` 解析 JSON，创建入站或落地实例 |
+| `src/module.cpp` | `kerlico::modules::wireguard()` 解析 JSON，创建入站、落地或组网对等链路实例 |
 
 ## 4. 报文格式
 
@@ -124,9 +127,9 @@ stateDiagram-v2
 
 ## 6. 数据面
 
-每个隧道由一个栈大小为 `1 MiB` 的 `CompactThread` 负责接收。UDP 套接字缓冲区优先申请 `4 MiB`，失败时依次尝试 `2 MiB`、`1 MiB` 和 `512 KiB`。`UserSpaceStack` 有活跃流时，`::poll` 等待 `25 ms`，完全空闲时无限等待（`-1`，无周期性唤醒）。有会话但没有流时，入站端按最近的会话清零时刻设置超时，范围为 `[1, 60000] ms`。落地端默认使用 `250 ms` 的定时器间隔，待处理握手也适用。
+每个隧道由一个栈大小为 `1 MiB` 的 `CompactThread` 负责接收。UDP 套接字缓冲区优先申请 `16 MiB`，失败时依次尝试 `8 MiB`、`4 MiB`、`2 MiB`、`1 MiB` 和 `512 KiB`。`UserSpaceStack` 有活跃流时，`::poll` 等待 `25 ms`，完全空闲时无限等待（`-1`，无周期性唤醒）。有会话但没有流时，入站端按最近的会话清零时刻设置超时，范围为 `[1, 60000] ms`。落地端默认使用 `250 ms` 的定时器间隔，待处理握手也适用。
 
-Linux 每次唤醒用 `recvmmsg(..., MSG_DONTWAIT)` 向 `AlignedRawBuf` 最多读入 `64` 个数据报，并把本批同步回复合并到 `TxBatch` 中，用 `sendmmsg(32)` 发送。其他平台用 `recvfrom` 向按 MTU 调整大小的 `AlignedRawBuf` 最多读入 `64` 个数据报。若读满就直接处理下一批，再调用 `::poll`。发送时直接用 `sendto` 和紧凑的 28 字节 `SockAddr` 联合体，省去每批 `TxBatch` 的内存页开销。每批只调用一次 `steady_clock::now()`。
+Linux 每次唤醒用 `recvmmsg(..., MSG_DONTWAIT)` 向 `AlignedRawBuf` 最多读入 `64` 个数据报，并把本批同步回复（及 `WgPeerLink` 的 `PeerLinkTxWave` 突发报文）合并到 `64 KiB` 的 `TxBatch` 中，用 `sendmmsg(32)` 发送。其他平台用 `recvfrom` 向按 MTU 调整大小的 `AlignedRawBuf` 最多读入 `64` 个数据报。若读满就直接处理下一批，再调用 `::poll`。发送时直接用 `sendto` 和紧凑的 28 字节 `SockAddr` 联合体，省去每批 `TxBatch` 的内存页开销。每批只调用一次 `steady_clock::now()`。
 
 ```mermaid
 flowchart TB
@@ -174,6 +177,20 @@ flowchart TB
 | `mtu` | 整数 | `1420` | — | `576..65472` 字节 |
 | `reserved` | 数值数组，长度为 3 | `[0,0,0]` | — | Cloudflare WARP 保留字节 |
 
+组网对等链路（`links.<name>` 中 `protocol` 为 `"wireguard"` 或 `"wg"`）支持 `mode`（`dial`、`listen` 或 `both`）、`mtu`（`1280..9000`，默认 `1360`）以及 `allowFrom` 源 CIDR 白名单（在握手与解密前校验，IPv4 映射的 IPv6 地址会先归一化为 IPv4）。不支持 `via`、`p2p`、`reliability.enabled` 以及显式设置 `streams != 1`。其 `settings` 字段如下。
+
+| 字段 | 类型 | 默认值 | 别名 | 说明 |
+|---|---|---|---|---|
+| `privateKeyFile` | 字符串 | — | — | `0600` 权限普通文件路径，内含 32 字节 Base64/Hex 私钥（与 `privateKey` 互斥） |
+| `privateKey` | 字符串 | — | `secretKey` | 内联 32 字节 Base64/Hex 私钥 |
+| `peerPublicKey` | 字符串 | 必填 | `publicKey` | 远端静态 X25519 公钥（不可与本端公钥相同） |
+| `pskFile` | 字符串 | — | — | 可选的 `0600` 权限普通文件路径，内含 32 字节 Base64/Hex 预共享密钥 |
+| `presharedKey` | 字符串 | — | `psk` | 可选的内联 32 字节 Base64/Hex 预共享密钥 |
+| `persistentKeepalive` | 整数 | `25`（`dial`/`both`）、`0`（`listen`） | — | 保活间隔秒数（`0..65535`） |
+| `rekeyAfterSec` | 整数 | `120` | — | 主动换钥周期秒数（`5..3600`） |
+| `rejectAfterSec` | 整数 | `180` | — | 会话硬过期秒数（`10..7200`，须大于 `rekeyAfterSec`） |
+| `reserved` | 数值数组，长度为 3 | `[0,0,0]` | — | 可选 3 字节报文保留字段 |
+
 ## 8. 安全注意事项
 
 - 握手发起报文使用单调递增的 TAI64N 时间戳防止重放。`tai64n_now()` 的分辨率为 1 纳秒，同一时钟刻度内的递增最多领先墙上时钟 `2 ms`，避免突发握手导致客户端重启后无法连接。每个传输会话都有可容纳 8,128 个报文的防重放窗口。
@@ -188,6 +205,7 @@ flowchart TB
 | `wg_inbound` | 入站与落地互通，包括跨 MTU 的多段 TCP、DNS 域名目标、UDP 数据报、拨号失败时的内层 TCP RST 和 ACK、ICMPv4 Echo、漫游、源 CIDR 检查（`allowedIPs` 为空时拒绝所有报文和拒绝网段重叠）、拒绝未授权对端、`remove_user` 撤销、IPv6 承载、双栈 DNS 故障切换、内层 IPv6、主动换钥和过期后按需重新握手 |
 | `wg_rank1` | 按地址族创建与复用套接字、首次发布时唤醒轮询线程、描述符回收、唤醒通知的排空和管道重新打开 |
 | `wg_rank1` | 计数器耗尽、并发回复、对端更新、上一代与待确认会话处理、接收期间撤销和同一落地上的并发写入 |
+| `wg_peer_link` | 链路配置校验与 `0600` 密钥文件权限检查、`allowFrom` 白名单、`dial` ↔ `listen` 与 `both` ↔ `both` 握手、`PeerLinkTxWave` 批量发送、带内 `BgpByteChannel` 收发与 `reset_session()` 恢复，以及完整 `OverlayRouter` BGP 会话跨越无损 WireGuard 换钥 |
 
 ## 10. 性能
 
