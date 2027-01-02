@@ -111,6 +111,7 @@ size_t build_faketcp_segment(bool is_v6,
                              uint32_t seq,
                              uint32_t ack,
                              uint8_t flags,
+                             uint16_t window,
                              const uint8_t* payload,
                              size_t payload_len,
                              uint8_t* out_buf,
@@ -131,7 +132,7 @@ size_t build_faketcp_segment(bool is_v6,
     write_be32_ft(out_buf + 8, ack);
     out_buf[12] = static_cast<uint8_t>((hdr_len / 4u) << 4);
     out_buf[13] = flags;
-    write_be16_ft(out_buf + 14, is_syn ? kFakeTcpSynWindow : kFakeTcpDataWindow);
+    write_be16_ft(out_buf + 14, is_syn ? kFakeTcpSynWindow : window);
     out_buf[16] = 0;  // Checksum zeroed prior to computation
     out_buf[17] = 0;
     out_buf[18] = 0;  // Urgent pointer
@@ -139,18 +140,18 @@ size_t build_faketcp_segment(bool is_v6,
 
     if (is_syn) {
         const uint16_t mss = is_v6 ? 1440u : 1460u;
-        // 12-byte Linux-compatible SYN options: MSS(4) + SACK-OK(2) + NOP(1) + WS=7(3) + NOP(2).
+        // 12-byte SYN options matching standard Fake-TCP: MSS(4) + NOP,WS=12(4) + NOP,NOP,SACK-OK(4).
         out_buf[20] = 2;
         out_buf[21] = 4;
         write_be16_ft(out_buf + 22, mss);
-        out_buf[24] = 4;  // SACK Permitted
-        out_buf[25] = 2;
-        out_buf[26] = 1;  // NOP
-        out_buf[27] = 3;  // Window Scale
-        out_buf[28] = 3;
-        out_buf[29] = kFakeTcpWindowScale;
-        out_buf[30] = 1;  // NOP
-        out_buf[31] = 1;  // NOP
+        out_buf[24] = 1;  // NOP
+        out_buf[25] = 3;  // Window Scale
+        out_buf[26] = 3;
+        out_buf[27] = kFakeTcpWindowScale;
+        out_buf[28] = 1;  // NOP
+        out_buf[29] = 1;  // NOP
+        out_buf[30] = 4;  // SACK Permitted
+        out_buf[31] = 2;
     }
 
     const uint16_t csum = is_v6
@@ -207,31 +208,50 @@ void FakeTcpSession::reset() noexcept {
     established_.store(false, std::memory_order_release);
     snd_seq_.store(0, std::memory_order_relaxed);
     rcv_ack_.store(0, std::memory_order_relaxed);
+    rcv_window_.store(kFakeTcpDefaultWindow, std::memory_order_relaxed);
 }
 
 void FakeTcpSession::allocate_tx_seq_ack(size_t payload_len,
                                          uint32_t& out_seq,
-                                         uint32_t& out_ack) noexcept {
+                                         uint32_t& out_ack,
+                                         uint16_t& out_window) noexcept {
     out_seq = snd_seq_.fetch_add(static_cast<uint32_t>(payload_len), std::memory_order_relaxed);
     out_ack = rcv_ack_.load(std::memory_order_relaxed);
+    out_window = static_cast<uint16_t>(
+        std::min<uint32_t>(rcv_window_.load(std::memory_order_relaxed) >> kFakeTcpWindowScale,
+                           65535u));
 }
 
-void FakeTcpSession::current_seq_ack(uint32_t& out_seq, uint32_t& out_ack) const noexcept {
+void FakeTcpSession::current_seq_ack(uint32_t& out_seq,
+                                     uint32_t& out_ack,
+                                     uint16_t& out_window) const noexcept {
     out_seq = snd_seq_.load(std::memory_order_relaxed);
     out_ack = rcv_ack_.load(std::memory_order_relaxed);
+    out_window = static_cast<uint16_t>(
+        std::min<uint32_t>(rcv_window_.load(std::memory_order_relaxed) >> kFakeTcpWindowScale,
+                           65535u));
 }
 
-void FakeTcpSession::on_authenticated_rx(uint32_t seg_seq, size_t payload_len) noexcept {
+bool FakeTcpSession::on_authenticated_rx(uint32_t seg_seq, size_t payload_len) noexcept {
     const uint32_t seg_end = seg_seq + static_cast<uint32_t>(payload_len);
     uint32_t cur = rcv_ack_.load(std::memory_order_relaxed);
     for (;;) {
-        if (!seq_gt_ft(seg_end, cur)) return;
-        if (static_cast<uint32_t>(seg_end - cur) > kMaxAckAdvanceJump) return;
+        if (!seq_gt_ft(seg_end, cur)) break;
+        if (static_cast<uint32_t>(seg_end - cur) > kMaxAckAdvanceJump) break;
         if (rcv_ack_.compare_exchange_weak(
                 cur, seg_end, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            return;
+            break;
         }
     }
+
+    uint32_t wnd = rcv_window_.load(std::memory_order_relaxed);
+    const uint32_t dec = static_cast<uint32_t>(payload_len);
+    if (wnd <= kFakeTcpRefillThreshold + dec) {
+        rcv_window_.store(kFakeTcpDefaultWindow, std::memory_order_relaxed);
+        return true;  // Emit pure ACK window update to refresh peer view
+    }
+    rcv_window_.store(wnd - dec, std::memory_order_relaxed);
+    return false;
 }
 
 FakeTcpHandshakeAction FakeTcpSession::initiate_syn(Clock::time_point now) noexcept {
