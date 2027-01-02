@@ -7,7 +7,7 @@ The `wg` and `wireguard` aliases select the same [Kerlico](https://github.com/ke
 - `Noise_IKpsk2` uses the module’s BLAKE2s implementation (RFC 7693), TAI64N handshake timestamps and a replay window per transport session.
 - The SDK’s user-space IPv4/IPv6 stack, shared with OpenVPN, hands TCP and UDP flows to `kerlico-outbound` and answers ICMP Echo locally. Each peer’s `allowedIPs` controls inner source addresses. An empty list denies all inner packets.
 - The landing supports Cloudflare WARP `reserved` bytes.
-- Overlay `links` carry L3 IPv4/IPv6 packets directly as standard Type 4 transport datagrams over UDP (`dial`, `listen`, or `both` mode) and run the in-band BGP byte channel over an internal link-local TCP session (`169.254.254.{1,2}:179`) that survives routine WireGuard rekeys without flapping BGP.
+- Overlay `links` carry L3 IPv4/IPv6 packets directly as standard Type 4 transport datagrams over UDP or Linux Fake-TCP (`settings.transport: "faketcp"`, `SOCK_RAW(IPPROTO_TCP)` with a synthetic 3-way TCP handshake and zero outer TCP retransmission) in `dial`, `listen`, or `both` mode, and run the in-band BGP byte channel over an internal link-local TCP session (`169.254.254.{1,2}:179`) that survives routine WireGuard rekeys without flapping BGP.
 
 ## Build and test
 

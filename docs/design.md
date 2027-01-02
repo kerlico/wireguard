@@ -8,7 +8,7 @@
 
 The landing dialer `make_wg_landing` supports Cloudflare WARP `reserved` bytes. WireGuard has no TCP carrier. Roaming updates a peer’s endpoint without keeping separate sticky state per address.
 
-`make_wg_peer_link` exposes the same standard `Noise_IKpsk2` UDP protocol as a `PeerLink` for Kerlico’s BGP overlay (`links.<name>.protocol: "wireguard"` or `"wg"`). Data packets traverse the tunnel verbatim as Type 4 transport datagrams with zero outer TCP encapsulation; the link’s `BgpByteChannel` runs over an internal RFC 3927 link-local TCP connection (`169.254.254.1` ↔ `169.254.254.2`, port `179`) deterministically assigned by comparing static public keys.
+`make_wg_peer_link` exposes the same standard `Noise_IKpsk2` protocol as a `PeerLink` for Kerlico’s BGP overlay (`links.<name>.protocol: "wireguard"` or `"wg"`). Data packets traverse the tunnel verbatim as Type 4 transport datagrams over UDP (`transport: "udp"`, default) or Linux Fake-TCP (`transport: "faketcp"`, `SOCK_RAW(IPPROTO_TCP)` with synthetic `SYN`/`SYN|ACK`/`ACK` framing, monotonically advancing sequence/ack numbers, cBPF port filtering, and zero outer TCP retransmission). The link’s `BgpByteChannel` runs over an internal RFC 3927 link-local TCP connection (`169.254.254.1` ↔ `169.254.254.2`, port `179`) deterministically assigned by comparing static public keys.
 
 ## 2. Interoperability
 
@@ -53,7 +53,8 @@ The inbound and landing share the protocol core. Each maintains its own UDP sock
 | `src/wg.cpp/.hpp` | Noise handshake, KDF, local BLAKE2s implementation (RFC 7693), transport AEAD, replay window and `WgPeerAccount` |
 | `src/inbound.cpp` | `WgInbound`: UDP listener, handshakes, peer table, inner-packet dispatch |
 | `src/landing.cpp` | `make_wg_landing`: the client-side Noise_IKpsk2 dialer |
-| `src/peer_link.cpp/.hpp` | `WgPeerLink`: standard WireGuard UDP `PeerLink` (`dial`/`listen`/`both`), `PeerLinkTxWave` `sendmmsg` batching, and in-band link-local BGP TCP channel (`169.254.254.{1,2}:179`) |
+| `src/peer_link.cpp/.hpp` | `WgPeerLink`: WireGuard UDP and Fake-TCP `PeerLink` (`dial`/`listen`/`both`), `PeerLinkTxWave` `sendmmsg` batching, and in-band link-local BGP TCP channel (`169.254.254.{1,2}:179`) |
+| `src/faketcp.cpp/.hpp` | Clean-room RFC 9293 Fake-TCP header framing, IPv4/IPv6 checksum, synthetic 3-way handshake state machine, and Linux `SOCK_RAW(IPPROTO_TCP)` + cBPF `SO_ATTACH_FILTER` transport helpers |
 | `src/udp_io.cpp/.hpp` | `LandingSockets` opens one nonblocking UDP socket per address family under `session_mutex_`. Publication wakes the I/O thread. The tunnel closes both sockets after the I/O and DNS workers have joined and the IP stack has closed its flows. |
 | `src/udp_io.cpp/.hpp` | `UdpReceiver` for both roles and the Linux-only `TxBatch`. Each receive thread owns its buffers. Both roles close the socket if nonblocking setup fails. `IoWakeup` drains notifications between polls and releases its pipe after the reader joins. |
 | `src/endpoint.cpp/.hpp` | Literal and scoped IP parsing, candidate checks, `EndpointSnapshot` reads and publication. Only the inbound reader updates `AtomicEndpoint`. `LandingAtomicEndpoint` serializes concurrent writers. |
@@ -181,6 +182,7 @@ Overlay peer links (`links.<name>` with `protocol: "wireguard"` or `"wg"`) suppo
 
 | Key | Type | Default | Alias | Meaning |
 |---|---|---|---|---|
+| `transport` | string | `"udp"` | — | Outer carrier: `"udp"` or `"faketcp"` (Linux `SOCK_RAW(IPPROTO_TCP)`, requires `CAP_NET_RAW` and an outbound kernel `RST` drop rule for the link port) |
 | `privateKeyFile` | string | — | — | Path to `0600` regular file with 32-byte Base64/hex private key (mutually exclusive with `privateKey`) |
 | `privateKey` | string | — | `secretKey` | Inline 32-byte Base64/hex private key |
 | `peerPublicKey` | string | required | `publicKey` | Remote peer static X25519 public key (must differ from local public key) |
@@ -206,6 +208,7 @@ Overlay peer links (`links.<name>` with `protocol: "wireguard"` or `"wg"`) suppo
 | `wg_rank1` | Per-family socket creation and reuse, poll notification on first publication, descriptor cleanup, wakeup draining and reopening |
 | `wg_rank1` | Counter exhaustion, concurrent replies, peer updates, previous and pending session handling, revocation during receive and concurrent writers on one landing |
 | `wg_peer_link` | Link config validation and `0600` key-file enforcement, `allowFrom` ACL, `dial` ↔ `listen` and `both` ↔ `both` handshakes, `PeerLinkTxWave` packet batching, in-band `BgpByteChannel` round-trip and `reset_session()` recovery, and full `OverlayRouter` BGP establishment surviving hitless WireGuard rekeys |
+| `wg_faketcp` | Fake-TCP IPv4/IPv6 framing, zero-copy in-place checksum, synthetic 3-way handshake, glare resolution, blind `RST` immunity, monotonic `seq`/`ack` tracking, and `settings.transport` validation |
 
 ## 10. Performance
 
