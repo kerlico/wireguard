@@ -22,10 +22,11 @@ void test_ipv4_and_ipv6_framing_and_checksum() {
     const uint8_t dst4[4] = {203, 0, 113, 20};
     const uint8_t payload[] = {4, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 
+    const uint16_t data_wnd = static_cast<uint16_t>(kFakeTcpDefaultWindow >> kFakeTcpWindowScale);
     uint8_t buf[128]{};
     const size_t n = build_faketcp_segment(
         /*is_v6=*/false, src4, dst4, 41234, 51820, 0x11223344u, 0x55667788u,
-        static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck),
+        kFakeTcpAck, data_wnd,
         payload, sizeof(payload), buf, sizeof(buf));
     assert(n == kFakeTcpHdrLen + sizeof(payload));
 
@@ -35,7 +36,8 @@ void test_ipv4_and_ipv6_framing_and_checksum() {
     assert(parsed.dst_port == 51820);
     assert(parsed.seq == 0x11223344u);
     assert(parsed.ack == 0x55667788u);
-    assert(parsed.flags == (kFakeTcpPsh | kFakeTcpAck));
+    assert(parsed.flags == kFakeTcpAck);
+    assert(parsed.window == data_wnd);
     assert(parsed.payload.size() == sizeof(payload));
     assert(std::memcmp(parsed.payload.data(), payload, sizeof(payload)) == 0);
 
@@ -44,7 +46,7 @@ void test_ipv4_and_ipv6_framing_and_checksum() {
     std::memcpy(inplace + kFakeTcpHdrLen, payload, sizeof(payload));
     const size_t n_in = build_faketcp_segment(
         false, src4, dst4, 41234, 51820, 0x11223344u, 0x55667788u,
-        static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck),
+        kFakeTcpAck, data_wnd,
         inplace + kFakeTcpHdrLen, sizeof(payload), inplace, sizeof(inplace));
     assert(n_in == n);
     assert(std::memcmp(inplace, buf, n) == 0);
@@ -54,14 +56,16 @@ void test_ipv4_and_ipv6_framing_and_checksum() {
     assert(!parse_faketcp_segment(false, src4, dst4, buf, n, parsed, true));
     buf[n - 1] ^= 0x01u;
 
-    // SYN segment includes 12-byte options (MSS, SACK-OK, WS=7).
+    // SYN segment includes 12-byte options (MSS, NOP+WS=12, NOP+NOP+SACK-OK).
     const size_t syn_len = build_faketcp_segment(
-        false, src4, dst4, 41234, 51820, 1000u, 0u, kFakeTcpSyn,
+        false, src4, dst4, 41234, 51820, 1000u, 0u, kFakeTcpSyn, 0,
         nullptr, 0, buf, sizeof(buf));
     assert(syn_len == kFakeTcpSynHdrLen);
     assert(parse_faketcp_segment(false, src4, dst4, buf, syn_len, parsed, true));
     assert(parsed.flags == kFakeTcpSyn && parsed.payload.empty());
     assert(parsed.window == kFakeTcpSynWindow);
+    assert(buf[24] == 1 && buf[25] == 3 && buf[26] == 3 && buf[27] == kFakeTcpWindowScale);
+    assert(buf[28] == 1 && buf[29] == 1 && buf[30] == 4 && buf[31] == 2);
 
     // IPv6 framing + odd payload length checksum.
     const uint8_t src6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
@@ -70,7 +74,7 @@ void test_ipv4_and_ipv6_framing_and_checksum() {
         4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const size_t n6 = build_faketcp_segment(
         /*is_v6=*/true, src6, dst6, 51821, 51821, 0xFFFFFFF0u, 0x00000010u,
-        static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck),
+        kFakeTcpAck, data_wnd,
         odd_payload, sizeof(odd_payload), buf, sizeof(buf));
     assert(n6 == kFakeTcpHdrLen + sizeof(odd_payload));
     assert(parse_faketcp_segment(true, src6, dst6, buf, n6, parsed, true));
@@ -121,20 +125,24 @@ void test_handshake_glare_rst_immunity_and_wraparound() {
     assert(!a.on_rx_control(rst, true, t0).send);
     assert(a.is_established());
 
-    // 3. Monotonic TX seq advance and authenticated RX ack tracking (including wraparound).
+    // 3. Monotonic TX seq advance and authenticated RX ack tracking + dynamic window refill.
     uint32_t s1 = 0, a1 = 0, s2 = 0, a2 = 0;
-    a.allocate_tx_seq_ack(148, s1, a1);
-    a.allocate_tx_seq_ack(1408, s2, a2);
+    uint16_t w1 = 0, w2 = 0;
+    a.allocate_tx_seq_ack(148, s1, a1, w1);
+    a.allocate_tx_seq_ack(1408, s2, a2, w2);
     assert(s2 == s1 + 148u);
     assert(a1 == synack.seq + 1u);
+    assert(w1 == static_cast<uint16_t>(kFakeTcpDefaultWindow >> kFakeTcpWindowScale));
 
-    b.on_authenticated_rx(s1, 148);
-    b.on_authenticated_rx(s2, 1408);
+    assert(!b.on_authenticated_rx(s1, 148));
+    assert(!b.on_authenticated_rx(s2, 1408));
     // Out-of-order older packet must not regress rcv_ack.
-    b.on_authenticated_rx(s1, 148);
+    (void)b.on_authenticated_rx(s1, 148);
     uint32_t b_seq = 0, b_ack = 0;
-    b.current_seq_ack(b_seq, b_ack);
+    uint16_t b_wnd = 0;
+    b.current_seq_ack(b_seq, b_ack, b_wnd);
     assert(b_ack == s2 + 1408u);
+    assert(b_wnd <= w1);
 
     // 4. Simultaneous open (glare): both C and D send SYN simultaneously.
     FakeTcpSession c;

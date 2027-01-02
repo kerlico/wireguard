@@ -3,10 +3,10 @@
 // Clean-room RFC 9293 Fake-TCP framing, synthetic 3-way handshake state machine,
 // and Linux SOCK_RAW(IPPROTO_TCP) carrier helpers for WireGuard PeerLinks.
 //
-// WireGuard Type 1-4 datagrams travel as PSH|ACK TCP segment payloads with valid
-// RFC 9293 headers, monotonically advancing seq/ack numbers, and a synthetic
-// SYN / SYN|ACK / ACK handshake so stateful firewalls and NATs track the flow as
-// TCP without introducing outer TCP retransmission or head-of-line blocking.
+// WireGuard Type 1-4 datagrams travel as ACK TCP segment payloads with valid
+// RFC 9293 headers, monotonically advancing seq/ack numbers, dynamic scaled
+// receive windows (WS=12), and a synthetic SYN / SYN|ACK / ACK handshake so
+// stateful firewalls and NATs track the flow as TCP without outer TCP retransmission.
 
 #include "endpoint.hpp"
 
@@ -27,10 +27,11 @@ inline constexpr uint8_t kFakeTcpPsh = 0x08;
 inline constexpr uint8_t kFakeTcpAck = 0x10;
 
 inline constexpr size_t kFakeTcpHdrLen = 20;
-inline constexpr size_t kFakeTcpSynHdrLen = 32;  // 20 B base + 12 B options (MSS, SACK-OK, WS=7)
-inline constexpr uint16_t kFakeTcpSynWindow = 64240;
-inline constexpr uint16_t kFakeTcpDataWindow = 65535;  // Scaled by WS=7 (~8 MiB)
-inline constexpr uint8_t kFakeTcpWindowScale = 7;
+inline constexpr size_t kFakeTcpSynHdrLen = 32;  // 20 B base + 12 B options (MSS, WS=12, SACK-OK)
+inline constexpr uint16_t kFakeTcpSynWindow = 65535;
+inline constexpr uint8_t kFakeTcpWindowScale = 12;
+inline constexpr uint32_t kFakeTcpDefaultWindow = 0x3400000u;  // 52 MiB -> 13312 scaled (WS=12)
+inline constexpr uint32_t kFakeTcpRefillThreshold = 0x1A00000u;
 
 enum class FakeTcpState : uint8_t {
     Idle = 0,
@@ -78,6 +79,7 @@ size_t build_faketcp_segment(bool is_v6,
                              uint32_t seq,
                              uint32_t ack,
                              uint8_t flags,
+                             uint16_t window,
                              const uint8_t* payload,
                              size_t payload_len,
                              uint8_t* out_buf,
@@ -112,15 +114,20 @@ public:
     void reset() noexcept;
 
     // Lock-free TX fast path: atomically advances `snd_seq` by `payload_len` and
-    // returns the starting `seq` and current `ack` for an outgoing PSH|ACK datagram.
+    // returns the starting `seq`, current `ack`, and scaled advertised `window`.
     void allocate_tx_seq_ack(size_t payload_len,
                              uint32_t& out_seq,
-                             uint32_t& out_ack) noexcept;
+                             uint32_t& out_ack,
+                             uint16_t& out_window) noexcept;
 
-    void current_seq_ack(uint32_t& out_seq, uint32_t& out_ack) const noexcept;
+    void current_seq_ack(uint32_t& out_seq,
+                         uint32_t& out_ack,
+                         uint16_t& out_window) const noexcept;
 
-    // Advances `rcv_ack` monotonically after a payload has been authenticated by WireGuard.
-    void on_authenticated_rx(uint32_t seg_seq, size_t payload_len) noexcept;
+    // Advances `rcv_ack` monotonically after a payload has been authenticated by WireGuard
+    // and decays the advertised receive window. Returns true when a pure ACK window update
+    // should be emitted to refill the advertised window.
+    bool on_authenticated_rx(uint32_t seg_seq, size_t payload_len) noexcept;
 
     // Initiates or retries a synthetic 3-way handshake (`SYN`).
     FakeTcpHandshakeAction initiate_syn(Clock::time_point now) noexcept;
@@ -148,6 +155,7 @@ private:
     alignas(64) std::atomic<bool> established_{false};
     alignas(64) std::atomic<uint32_t> snd_seq_{0};
     alignas(64) std::atomic<uint32_t> rcv_ack_{0};
+    alignas(64) std::atomic<uint32_t> rcv_window_{kFakeTcpDefaultWindow};
 };
 
 // Linux SOCK_RAW(IPPROTO_TCP) helpers. On non-Linux hosts `open_faketcp_raw_socket`
