@@ -3,10 +3,10 @@
 // Clean-room RFC 9293 Fake-TCP framing, synthetic 3-way handshake state machine,
 // and Linux SOCK_RAW(IPPROTO_TCP) carrier helpers for WireGuard PeerLinks.
 //
-// WireGuard Type 1-4 datagrams travel as ACK TCP segment payloads with valid
-// RFC 9293 headers, monotonically advancing seq/ack numbers, dynamic scaled
-// receive windows (WS=12), and a synthetic SYN / SYN|ACK / ACK handshake so
-// stateful firewalls and NATs track the flow as TCP without outer TCP retransmission.
+// WireGuard Type 1-4 datagrams travel as PSH|ACK TCP segment payloads (PSH flushes
+// Linux NIC GRO per datagram so SOCK_RAW never receives coalesced segments) with valid
+// RFC 9293 headers, monotonically advancing seq/ack numbers, dynamic scaled receive
+// windows (WS=12), and a synthetic SYN / SYN|ACK / ACK handshake.
 
 #include "endpoint.hpp"
 
