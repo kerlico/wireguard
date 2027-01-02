@@ -1195,9 +1195,11 @@ private:
             faketcp_session_.allocate_tx_seq_ack(len, seq, ack, wnd);
 
             alignas(8) uint8_t seg_buf[kFakeTcpHdrLen + kMaxWgLinkMtu + kMinTransportSize + 48];
+            // PSH|ACK flushes Linux NIC GRO after each datagram so SOCK_RAW never receives
+            // coalesced multi-datagram segments with partial checksums.
             const size_t seg_len = build_faketcp_segment(
                 is_v6, local_ip, dst_ip, faketcp_local_port_, dst_port,
-                seq, ack, kFakeTcpAck, wnd,
+                seq, ack, static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck), wnd,
                 data, len, seg_buf, sizeof(seg_buf));
             if (seg_len == 0) return false;
 
@@ -1325,7 +1327,7 @@ private:
                             faketcp_session_.allocate_tx_seq_ack(sealed.size(), seq, ack, wnd);
                             const size_t seg_len = build_faketcp_segment(
                                 is_v6, local_ip, dst_ip, faketcp_local_port_, dst_port,
-                                seq, ack, kFakeTcpAck, wnd,
+                                seq, ack, static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck), wnd,
                                 dst_buf.data() + kFakeTcpHdrLen, sealed.size(),
                                 dst_buf.data(), dst_buf.size());
                             if (seg_len == 0) return false;
