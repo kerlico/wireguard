@@ -734,6 +734,40 @@ int64_t steady_now_ns() noexcept {
         .count();
 }
 
+int64_t tp_to_ns(Clock::time_point tp) noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+}
+
+std::atomic<uint64_t> g_next_wg_link_id{1};
+
+struct TlsWgSessionSlot {
+    uint64_t link_id{0};
+    uint64_t generation{0};
+    uint32_t pin_depth{0};
+    std::shared_ptr<const void> session;
+};
+
+thread_local std::array<TlsWgSessionSlot, 16> g_tls_wg_session_cache{};
+
+inline bool same_sockaddr_ip_port(const sockaddr_storage& a,
+                                  socklen_t alen,
+                                  const sockaddr_storage& b,
+                                  socklen_t blen) noexcept {
+    if (alen == 0 || alen != blen || a.ss_family != b.ss_family) return false;
+    if (a.ss_family == AF_INET) {
+        const auto* sa = reinterpret_cast<const sockaddr_in*>(&a);
+        const auto* sb = reinterpret_cast<const sockaddr_in*>(&b);
+        return sa->sin_port == sb->sin_port && sa->sin_addr.s_addr == sb->sin_addr.s_addr;
+    }
+    if (a.ss_family == AF_INET6) {
+        const auto* sa = reinterpret_cast<const sockaddr_in6*>(&a);
+        const auto* sb = reinterpret_cast<const sockaddr_in6*>(&b);
+        return sa->sin6_port == sb->sin6_port &&
+               std::memcmp(&sa->sin6_addr, &sb->sin6_addr, 16) == 0;
+    }
+    return false;
+}
+
 class WgPeerLink final : public PeerLink {
 public:
     WgPeerLink(ParsedWgLinkConfig cfg, Stats& stats)
@@ -760,6 +794,12 @@ public:
 
     ~WgPeerLink() override {
         stop();
+        auto& slot = g_tls_wg_session_cache[link_id_ & 15u];
+        if (slot.link_id == link_id_ && slot.pin_depth == 0) {
+            slot.link_id = 0;
+            slot.generation = 0;
+            slot.session.reset();
+        }
         OPENSSL_cleanse(cfg_.local_private.bytes.data(), cfg_.local_private.bytes.size());
         OPENSSL_cleanse(cfg_.psk.data(), cfg_.psk.size());
         OPENSSL_cleanse(mac1_key_local_.data(), mac1_key_local_.size());
@@ -886,6 +926,7 @@ public:
             });
 
         boot_time_ = Clock::now();
+        coarse_now_ns_.store(tp_to_ns(boot_time_), std::memory_order_release);
         io_thread_ = CompactThread([this]() { this->io_loop(); });
         return true;
     }
@@ -906,8 +947,10 @@ public:
     bool is_datagram_transport() const noexcept override { return true; }
 
     void set_packet_sink(PacketSinkFn sink) override {
+        auto wrapped = sink ? std::make_shared<const PacketSinkFn>(std::move(sink)) : nullptr;
         std::lock_guard<std::mutex> lock(cb_mu_);
-        packet_sink_ = std::move(sink);
+        sink_ptr_ = std::move(wrapped);
+        sink_gen_.fetch_add(1, std::memory_order_release);
     }
 
     void set_state_callback(StateCallbackFn on_state) override {
@@ -944,12 +987,17 @@ public:
 
     bool fast_congested() const noexcept override { return false; }
 
+    uint32_t fast_rtt_us() const noexcept override {
+        return rtt_us_.load(std::memory_order_relaxed);
+    }
+
     void stop() override {
         if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
         fast_data_ready_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(cb_mu_);
-            packet_sink_ = {};
+            sink_ptr_.reset();
+            sink_gen_.fetch_add(1, std::memory_order_release);
             state_callback_ = {};
         }
         {
@@ -960,6 +1008,7 @@ public:
         if (io_thread_.joinable()) {
             io_thread_.join();
         }
+        local_sink_.reset();
         {
             std::shared_ptr<stack::TunnelStream> s1;
             std::shared_ptr<stack::TunnelStream> s2;
@@ -979,6 +1028,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(session_pub_mu_);
             published_active_.reset();
+            published_gen_.fetch_add(1, std::memory_order_release);
         }
         active_.reset();
         previous_.reset();
@@ -996,6 +1046,8 @@ private:
         uint32_t peer_index{0};
         std::shared_ptr<TransportAead> aead;
         Clock::time_point established_at{};
+        int64_t rekey_at_ns{0};
+        int64_t reject_at_ns{0};
         bool initiated_by_us{false};
 
         alignas(64) std::atomic<uint64_t> send_counter{0};
@@ -1008,22 +1060,27 @@ private:
                        ReplayWindow::kRejectAfterMessages;
         }
 
+        bool is_valid_ns(int64_t now_ns) const noexcept {
+            return now_ns < reject_at_ns &&
+                   send_counter.load(std::memory_order_relaxed) <
+                       ReplayWindow::kRejectAfterMessages;
+        }
+
         bool needs_rekey(Clock::time_point now,
                          std::chrono::seconds rekey_after,
                          uint64_t counter) const noexcept {
             return (now - established_at) >= rekey_after || counter >= kRekeyAfterMessages;
         }
 
+        bool needs_rekey_ns(int64_t now_ns, uint64_t counter) const noexcept {
+            return now_ns >= rekey_at_ns || counter >= kRekeyAfterMessages;
+        }
+
         bool next_send_counter(uint64_t& out) noexcept {
-            uint64_t cur = send_counter.load(std::memory_order_relaxed);
-            for (;;) {
-                if (cur >= ReplayWindow::kRejectAfterMessages) return false;
-                if (send_counter.compare_exchange_weak(
-                        cur, cur + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                    out = cur;
-                    return true;
-                }
-            }
+            const uint64_t cur = send_counter.fetch_add(1, std::memory_order_relaxed);
+            if (cur >= ReplayWindow::kRejectAfterMessages) return false;
+            out = cur;
+            return true;
         }
     };
 
@@ -1253,19 +1310,65 @@ private:
         return true;
     }
 
+    std::shared_ptr<ActiveSession> load_published_session_slow(uint64_t& out_gen) const noexcept {
+        std::lock_guard<std::mutex> lock(session_pub_mu_);
+        out_gen = published_gen_.load(std::memory_order_relaxed);
+        return published_active_;
+    }
+
     bool send_wire_ip_packet(std::span<const uint8_t> ip_packet, bool is_user_data) noexcept {
-        std::shared_ptr<ActiveSession> sess;
-        {
-            std::lock_guard<std::mutex> lock(session_pub_mu_);
-            sess = published_active_;
+        // Lock-free thread-local generation-cached ActiveSession pin (zero mutex, zero refcount).
+        struct ScopedSessionPin {
+            TlsWgSessionSlot* pinned{nullptr};
+            std::shared_ptr<ActiveSession> fallback_owner;
+            ActiveSession* ptr{nullptr};
+            ~ScopedSessionPin() {
+                if (pinned != nullptr) --pinned->pin_depth;
+            }
+        } sess_guard;
+
+        const uint64_t gen = published_gen_.load(std::memory_order_acquire);
+        auto& slot = g_tls_wg_session_cache[link_id_ & 15u];
+        if (slot.link_id == link_id_ && slot.generation == gen) [[likely]] {
+            if (!slot.session) {
+                if (is_user_data) tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            ++slot.pin_depth;
+            sess_guard.pinned = &slot;
+            sess_guard.ptr = const_cast<ActiveSession*>(
+                static_cast<const ActiveSession*>(slot.session.get()));
+        } else {
+            uint64_t fresh_gen = 0;
+            auto fresh = load_published_session_slow(fresh_gen);
+            if (slot.pin_depth == 0) {
+                slot.link_id = link_id_;
+                slot.generation = fresh_gen;
+                slot.session = fresh;
+                if (!fresh) {
+                    if (is_user_data) tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                ++slot.pin_depth;
+                sess_guard.pinned = &slot;
+                sess_guard.ptr = fresh.get();
+            } else {
+                if (!fresh) {
+                    if (is_user_data) tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                sess_guard.ptr = fresh.get();
+                sess_guard.fallback_owner = std::move(fresh);
+            }
         }
-        if (!sess || !sess->aead) {
+        ActiveSession* sess = sess_guard.ptr;
+        if (sess == nullptr || !sess->aead) {
             if (is_user_data) tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
 
-        const auto now = Clock::now();
-        if (!sess->is_valid(now, std::chrono::seconds(cfg_.reject_after_sec))) {
+        const int64_t now_ns = coarse_now_ns_.load(std::memory_order_relaxed);
+        if (!sess->is_valid_ns(now_ns)) {
             wakeup_.signal();
             if (is_user_data) tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -1339,9 +1442,8 @@ private:
                                 uplink_bytes_counter_->fetch_add(ip_packet.size(),
                                                                  std::memory_order_relaxed);
                             }
-                            last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
-                            if (sess->needs_rekey(now, std::chrono::seconds(cfg_.rekey_after_sec),
-                                                  counter)) {
+                            last_tx_ns_.store(now_ns, std::memory_order_relaxed);
+                            if (sess->needs_rekey_ns(now_ns, counter)) {
                                 if (!rekey_requested_.exchange(true, std::memory_order_acq_rel)) {
                                     wakeup_.signal();
                                 }
@@ -1367,8 +1469,8 @@ private:
                         if (uplink_bytes_counter_) {
                             uplink_bytes_counter_->fetch_add(ip_packet.size(), std::memory_order_relaxed);
                         }
-                        last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
-                        if (sess->needs_rekey(now, std::chrono::seconds(cfg_.rekey_after_sec), counter)) {
+                        last_tx_ns_.store(now_ns, std::memory_order_relaxed);
+                        if (sess->needs_rekey_ns(now_ns, counter)) {
                             if (!rekey_requested_.exchange(true, std::memory_order_acq_rel)) {
                                 wakeup_.signal();
                             }
@@ -1397,8 +1499,8 @@ private:
                     uplink_bytes_counter_->fetch_add(ip_packet.size(), std::memory_order_relaxed);
                 }
             }
-            last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
-            if (sess->needs_rekey(now, std::chrono::seconds(cfg_.rekey_after_sec), counter)) {
+            last_tx_ns_.store(now_ns, std::memory_order_relaxed);
+            if (sess->needs_rekey_ns(now_ns, counter)) {
                 if (!rekey_requested_.exchange(true, std::memory_order_acq_rel)) {
                     wakeup_.signal();
                 }
@@ -1441,6 +1543,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(session_pub_mu_);
             published_active_ = active_;
+            published_gen_.fetch_add(1, std::memory_order_release);
         }
         const bool ready = (active_ != nullptr);
         fast_data_ready_.store(ready, std::memory_order_release);
@@ -1750,13 +1853,24 @@ private:
         return true;
     }
 
+    void record_rtt_sample(Clock::time_point sent_at, Clock::time_point now) noexcept {
+        const auto rtt = std::chrono::duration_cast<std::chrono::microseconds>(now - sent_at);
+        if (rtt.count() > 0 && rtt.count() < 60'000'000) {
+            rtt_us_.store(static_cast<uint32_t>(rtt.count()), std::memory_order_relaxed);
+        }
+    }
+
     bool handle_datagram(uint8_t* data,
                          size_t len,
                          const sockaddr_storage& from,
                          socklen_t from_len,
-                         int rx_fd) {
+                         int rx_fd,
+                         Clock::time_point batch_now,
+                         int64_t batch_now_ns) {
         if (len < 4) return false;
-        if (!cfg_.allow_from.empty() && !match_allow_list(cfg_.allow_from, from, from_len)) {
+        const bool same_peer = same_sockaddr_ip_port(from, from_len, last_auth_from_, last_auth_from_len_);
+        if (!same_peer && !cfg_.allow_from.empty() &&
+            !match_allow_list(cfg_.allow_from, from, from_len)) {
             return false;
         }
 
@@ -1778,9 +1892,7 @@ private:
                 return false;
             }
 
-            const auto now = Clock::now();
-            if (!matched->aead ||
-                (now - matched->established_at) >= std::chrono::seconds(cfg_.reject_after_sec)) {
+            if (!matched->aead || batch_now_ns >= matched->reject_at_ns) {
                 return false;
             }
 
@@ -1791,10 +1903,19 @@ private:
                 return false;
             }
 
-            // Authenticated packet: update roaming endpoint and liveness timestamps.
-            peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
-            last_rx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            // Authenticated packet: update roaming endpoint only when source changes.
+            if (!same_peer) {
+                last_auth_from_ = from;
+                last_auth_from_len_ = from_len;
+                peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
+            }
+            last_rx_ns_.store(batch_now_ns, std::memory_order_relaxed);
             faketcp_wg_retries_ = 0;
+
+            if (awaiting_resp_rtt_ && recv_idx == awaiting_resp_rtt_idx_) {
+                awaiting_resp_rtt_ = false;
+                record_rtt_sample(last_resp_sent_at_, Clock::now());
+            }
 
             if (promote_next) {
                 previous_ = active_;
@@ -1822,13 +1943,14 @@ private:
                 downlink_bytes_counter_->fetch_add(ip_pkt.size(), std::memory_order_relaxed);
             }
 
-            PacketSinkFn sink;
-            {
+            const uint64_t cur_gen = sink_gen_.load(std::memory_order_acquire);
+            if (cur_gen != local_sink_gen_) [[unlikely]] {
                 std::lock_guard<std::mutex> lock(cb_mu_);
-                sink = packet_sink_;
+                local_sink_ = sink_ptr_;
+                local_sink_gen_ = sink_gen_.load(std::memory_order_relaxed);
             }
-            if (sink) {
-                sink(ip_pkt);
+            if (local_sink_) {
+                (*local_sink_)(ip_pkt);
             }
             return true;
         }
@@ -1849,9 +1971,13 @@ private:
             if (!accepted.has_value()) return false;
             if (!accepted->session.keys.init_aead()) return false;
 
+            const auto now = Clock::now();
+            const int64_t now_ns = tp_to_ns(now);
             last_peer_tai64n_ = accepted->tai64n;
+            last_auth_from_ = from;
+            last_auth_from_len_ = from_len;
             peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
-            last_rx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            last_rx_ns_.store(now_ns, std::memory_order_relaxed);
             faketcp_wg_retries_ = 0;
 
             accepted->response_wire[1] = cfg_.reserved[0];
@@ -1863,13 +1989,20 @@ private:
             (void)send_raw_datagram(
                 rx_fd, accepted->response_wire.data(), accepted->response_wire.size(),
                 dst, from_len, false);
-            last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            last_tx_ns_.store(now_ns, std::memory_order_relaxed);
+            last_resp_sent_at_ = now;
+            awaiting_resp_rtt_idx_ = accepted->session.local_index;
+            awaiting_resp_rtt_ = true;
 
             auto sess = std::make_shared<ActiveSession>();
             sess->local_index = accepted->session.local_index;
             sess->peer_index = accepted->session.peer_index;
             sess->aead = std::move(accepted->session.keys.aead);
-            sess->established_at = Clock::now();
+            sess->established_at = now;
+            sess->rekey_at_ns =
+                now_ns + static_cast<int64_t>(cfg_.rekey_after_sec) * 1'000'000'000LL;
+            sess->reject_at_ns =
+                now_ns + static_cast<int64_t>(cfg_.reject_after_sec) * 1'000'000'000LL;
             sess->initiated_by_us = false;
             accepted->session.keys.cleanse();
 
@@ -1892,14 +2025,13 @@ private:
             if (!completed->keys.init_aead()) return false;
 
             const auto now = Clock::now();
-            const auto rtt = std::chrono::duration_cast<std::chrono::microseconds>(
-                now - pending_init_->sent_at);
-            if (rtt.count() > 0 && rtt.count() < 60'000'000) {
-                rtt_us_.store(static_cast<uint32_t>(rtt.count()), std::memory_order_relaxed);
-            }
+            const int64_t now_ns = tp_to_ns(now);
+            record_rtt_sample(pending_init_->sent_at, now);
 
+            last_auth_from_ = from;
+            last_auth_from_len_ = from_len;
             peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
-            last_rx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            last_rx_ns_.store(now_ns, std::memory_order_relaxed);
             faketcp_wg_retries_ = 0;
 
             auto sess = std::make_shared<ActiveSession>();
@@ -1907,6 +2039,10 @@ private:
             sess->peer_index = completed->peer_index;
             sess->aead = std::move(completed->keys.aead);
             sess->established_at = now;
+            sess->rekey_at_ns =
+                now_ns + static_cast<int64_t>(cfg_.rekey_after_sec) * 1'000'000'000LL;
+            sess->reject_at_ns =
+                now_ns + static_cast<int64_t>(cfg_.reject_after_sec) * 1'000'000'000LL;
             sess->initiated_by_us = true;
             completed->keys.cleanse();
 
@@ -1926,7 +2062,7 @@ private:
                 cfg_.peer_public, pending_init_->state.last_mac1, data, len, &rx_idx);
             if (cookie.has_value() && rx_idx == pending_init_->state.local_index) {
                 cookie_ = *cookie;
-                cookie_received_at_ = Clock::now();
+                cookie_received_at_ = batch_now;
                 cookie_valid_ = true;
                 return true;
             }
@@ -1938,7 +2074,9 @@ private:
                                size_t raw_len,
                                const sockaddr_storage& from,
                                socklen_t from_len,
-                               int rx_fd) {
+                               int rx_fd,
+                               Clock::time_point batch_now,
+                               int64_t batch_now_ns) {
         uint8_t local_v6_fallback[16]{};
         const bool is_v6 = (bound_family_ == AF_INET6);
         if (is_v6 && !load_faketcp_local_ip(local_v6_fallback)) {
@@ -1958,15 +2096,24 @@ private:
             return;
         }
 
+        // Parse header first; verify TCP checksum on control segments (empty payload),
+        // skipping redundant software checksum over WireGuard data segments already
+        // authenticated by 128-bit Poly1305 AEAD.
         ParsedFakeTcp parsed{};
         if (!parse_faketcp_segment(is_v6, src_ip, dst_ip, tcp_ptr, tcp_len, parsed,
-                                   /*verify_checksum=*/true)) {
+                                   /*verify_checksum=*/false)) {
             return;
         }
         if (parsed.dst_port != faketcp_local_port_) return;
         if ((cfg_.mode == LinkMode::Dial || cfg_.mode == LinkMode::Both) &&
             parsed.src_port != cfg_.port) {
             return;
+        }
+        if (parsed.payload.empty()) {
+            const uint16_t check = is_v6
+                                       ? compute_faketcp_checksum_v6(src_ip, dst_ip, tcp_ptr, tcp_len)
+                                       : compute_faketcp_checksum_v4(src_ip, dst_ip, tcp_ptr, tcp_len);
+            if (check != 0) return;
         }
 
         sockaddr_storage from_with_port{};
@@ -1985,12 +2132,49 @@ private:
             from_wp_len = sizeof(sockaddr_in6);
         }
 
-        if (!cfg_.allow_from.empty() &&
-            !match_allow_list(cfg_.allow_from, from_with_port, from_wp_len)) {
+        const bool same_peer = same_sockaddr_ip_port(
+            from_with_port, from_wp_len, last_auth_from_, last_auth_from_len_);
+        if (!same_peer) {
+            if (!cfg_.allow_from.empty() &&
+                !match_allow_list(cfg_.allow_from, from_with_port, from_wp_len)) {
+                return;
+            }
+        }
+
+        // Fast steady-state path: established Fake-TCP carrying WireGuard data (no SYN/RST).
+        if (!parsed.payload.empty() &&
+            (parsed.flags & (kFakeTcpSyn | kFakeTcpRst)) == 0 &&
+            faketcp_session_.is_established() && same_peer) [[likely]] {
+            if (!is_v6 && (!has_cached_rx_local_ip_v4_ ||
+                           std::memcmp(cached_rx_local_ip_v4_, dst_ip, 4) != 0)) {
+                std::memcpy(cached_rx_local_ip_v4_, dst_ip, 4);
+                has_cached_rx_local_ip_v4_ = true;
+                store_faketcp_local_ip(dst_ip);
+            }
+            const ptrdiff_t pay_off = parsed.payload.data() - raw_data;
+            if (pay_off >= 0 &&
+                static_cast<size_t>(pay_off) + parsed.payload.size() <= raw_len) {
+                uint8_t* mut_pay = raw_data + pay_off;
+                if (handle_datagram(mut_pay, parsed.payload.size(),
+                                    from_with_port, from_wp_len, rx_fd,
+                                    batch_now, batch_now_ns)) {
+                    if (faketcp_session_.on_authenticated_rx(parsed.seq, parsed.payload.size())) {
+                        uint32_t wseq = 0;
+                        uint32_t wack = 0;
+                        uint16_t wwnd = 0;
+                        faketcp_session_.current_seq_ack(wseq, wack, wwnd);
+                        SockAddr wdst{};
+                        std::memcpy(&wdst.sa, &from_with_port, from_wp_len);
+                        if (send_faketcp_control(rx_fd, wseq, wack, kFakeTcpAck, wdst, from_wp_len)) {
+                            last_tx_ns_.store(batch_now_ns, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
             return;
         }
 
-        // In Dial/Both mode, reject control packets from unexpected source IPs.
+        // Control or roaming/re-open path.
         SockAddr cur_peer{};
         socklen_t cur_peer_len = 0;
         const bool has_cur_peer = peer_endpoint_.load(cur_peer, cur_peer_len);
@@ -2007,17 +2191,30 @@ private:
             return;
         }
 
-        if (!is_v6) {
+        if (!is_v6 && (!has_cached_rx_local_ip_v4_ ||
+                       std::memcmp(cached_rx_local_ip_v4_, dst_ip, 4) != 0)) {
+            std::memcpy(cached_rx_local_ip_v4_, dst_ip, 4);
+            has_cached_rx_local_ip_v4_ = true;
             store_faketcp_local_ip(dst_ip);
         }
 
         const auto now = Clock::now();
         const int64_t lrx = last_rx_ns_.load(std::memory_order_relaxed);
-        const bool peer_silent = (lrx == 0) || ((steady_now_ns() - lrx) >= 2'000'000'000LL);
+        const bool peer_silent = (lrx == 0) || ((batch_now_ns - lrx) >= 2'000'000'000LL);
         const bool allow_reopen_syn = !active_ || matches_cur_peer_ip || peer_silent;
         const bool was_established = faketcp_session_.is_established();
         const FakeTcpHandshakeAction act =
             faketcp_session_.on_rx_control(parsed, allow_reopen_syn, now);
+
+        if (!was_established && faketcp_session_.is_established()) {
+            if (faketcp_syn_sent_at_.time_since_epoch().count() != 0) {
+                record_rtt_sample(faketcp_syn_sent_at_, now);
+                faketcp_syn_sent_at_ = {};
+            } else if (faketcp_synack_sent_at_.time_since_epoch().count() != 0) {
+                record_rtt_sample(faketcp_synack_sent_at_, now);
+                faketcp_synack_sent_at_ = {};
+            }
+        }
 
         if (act.send) {
             SockAddr reply_dst{};
@@ -2029,8 +2226,11 @@ private:
                     refresh_faketcp_local_ip(reply_dst, from_wp_len);
                 }
             }
+            if ((act.flags & (kFakeTcpSyn | kFakeTcpAck)) == (kFakeTcpSyn | kFakeTcpAck)) {
+                faketcp_synack_sent_at_ = now;
+            }
             if (send_faketcp_control(rx_fd, act.seq, act.ack, act.flags, reply_dst, from_wp_len)) {
-                last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                last_tx_ns_.store(tp_to_ns(now), std::memory_order_relaxed);
             }
             if (!was_established && faketcp_session_.is_established() && !active_) {
                 (void)start_handshake_initiation(now);
@@ -2043,7 +2243,8 @@ private:
                 static_cast<size_t>(pay_off) + parsed.payload.size() <= raw_len) {
                 uint8_t* mut_pay = raw_data + pay_off;
                 if (handle_datagram(mut_pay, parsed.payload.size(),
-                                    from_with_port, from_wp_len, rx_fd)) {
+                                    from_with_port, from_wp_len, rx_fd,
+                                    batch_now, batch_now_ns)) {
                     if (faketcp_session_.on_authenticated_rx(parsed.seq, parsed.payload.size())) {
                         uint32_t wseq = 0;
                         uint32_t wack = 0;
@@ -2052,7 +2253,7 @@ private:
                         SockAddr wdst{};
                         std::memcpy(&wdst.sa, &from_with_port, from_wp_len);
                         if (send_faketcp_control(rx_fd, wseq, wack, kFakeTcpAck, wdst, from_wp_len)) {
-                            last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                            last_tx_ns_.store(batch_now_ns, std::memory_order_relaxed);
                         }
                     }
                 }
@@ -2147,9 +2348,11 @@ private:
                     (faketcp_session_.state() == FakeTcpState::Idle ||
                      faketcp_session_.needs_syn_retry(now))) {
                     const auto act = faketcp_session_.initiate_syn(now);
-                    if (act.send &&
-                        send_faketcp_control(fd, act.seq, act.ack, act.flags, dst, dst_len)) {
-                        last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                    if (act.send) {
+                        faketcp_syn_sent_at_ = now;
+                        if (send_faketcp_control(fd, act.seq, act.ack, act.flags, dst, dst_len)) {
+                            last_tx_ns_.store(tp_to_ns(now), std::memory_order_relaxed);
+                        }
                     }
                 }
                 need_init = false;
@@ -2246,6 +2449,10 @@ private:
             const int rc = ::poll(fds, nfds, timeout_ms);
             if (stopped_.load(std::memory_order_acquire)) break;
 
+            const auto loop_now = Clock::now();
+            const int64_t loop_now_ns = tp_to_ns(loop_now);
+            coarse_now_ns_.store(loop_now_ns, std::memory_order_relaxed);
+
             if (rc > 0) {
                 nfds_t idx = 0;
                 if (wfd >= 0) {
@@ -2260,17 +2467,26 @@ private:
                         clear_udp_socket_error(sfd);
                     }
                     if (fds[idx].revents & POLLIN) {
-                        // Batch forwarded transit packets into one sendmmsg per RX wave.
+                        // Batch forwarded transit packets (and Linux TUN GRO coalescing)
+                        // into one flush per RX wave.
                         PeerLinkTxWave tx_wave;
                         for (int burst = 0; burst < 16; ++burst) {
+                            const auto b_now = (burst == 0) ? loop_now : Clock::now();
+                            const int64_t b_now_ns = (burst == 0) ? loop_now_ns : tp_to_ns(b_now);
+                            if (burst > 0) {
+                                coarse_now_ns_.store(b_now_ns, std::memory_order_relaxed);
+                            }
                             const bool full = receiver.drain(
                                 sfd,
-                                [this, sfd](uint8_t* data, size_t len,
-                                            const sockaddr_storage& from, socklen_t from_len) {
+                                [this, sfd, b_now, b_now_ns](uint8_t* data, size_t len,
+                                                             const sockaddr_storage& from,
+                                                             socklen_t from_len) {
                                     if (cfg_.transport == WgTransport::FakeTcp) {
-                                        this->handle_faketcp_packet(data, len, from, from_len, sfd);
+                                        this->handle_faketcp_packet(
+                                            data, len, from, from_len, sfd, b_now, b_now_ns);
                                     } else {
-                                        (void)this->handle_datagram(data, len, from, from_len, sfd);
+                                        (void)this->handle_datagram(
+                                            data, len, from, from_len, sfd, b_now, b_now_ns);
                                     }
                                 });
                             if (!full || stopped_.load(std::memory_order_acquire)) break;
@@ -2279,7 +2495,9 @@ private:
                 }
             }
 
-            run_timers(Clock::now());
+            const auto timer_now = Clock::now();
+            coarse_now_ns_.store(tp_to_ns(timer_now), std::memory_order_relaxed);
+            run_timers(timer_now);
         }
     }
 
@@ -2307,7 +2525,9 @@ private:
     LandingSockets dial_sockets_;
     LandingAtomicEndpoint peer_endpoint_;
 
-    // Published active session snapshot for lock-free TX hot path.
+    // Published active session snapshot for lock-free TLS-cached TX hot path.
+    const uint64_t link_id_{g_next_wg_link_id.fetch_add(1, std::memory_order_relaxed)};
+    std::atomic<uint64_t> published_gen_{1};
     mutable std::mutex session_pub_mu_;
     std::shared_ptr<ActiveSession> published_active_;
 
@@ -2327,6 +2547,17 @@ private:
     Clock::time_point last_dns_resolve_at_{};
     Clock::time_point last_bgp_tick_at_{};
     Clock::time_point last_bgp_dial_at_{};
+    Clock::time_point last_resp_sent_at_{};
+    uint32_t awaiting_resp_rtt_idx_{0};
+    bool awaiting_resp_rtt_{false};
+    Clock::time_point faketcp_syn_sent_at_{};
+    Clock::time_point faketcp_synack_sent_at_{};
+    sockaddr_storage last_auth_from_{};
+    socklen_t last_auth_from_len_{0};
+    uint8_t cached_rx_local_ip_v4_[4]{};
+    bool has_cached_rx_local_ip_v4_{false};
+    std::shared_ptr<const PacketSinkFn> local_sink_;
+    uint64_t local_sink_gen_{0};
 
     // In-band BGP over UserSpaceStack.
     std::unique_ptr<stack::UserSpaceStack> bgp_stack_;
@@ -2345,21 +2576,27 @@ private:
 
     // Callbacks and metrics.
     mutable std::mutex cb_mu_;
-    PacketSinkFn packet_sink_;
+    std::atomic<uint64_t> sink_gen_{0};
+    std::shared_ptr<const PacketSinkFn> sink_ptr_;
     StateCallbackFn state_callback_;
 
     mutable std::mutex metrics_mu_;
     LinkMetrics metrics_{};
 
+    // Cache-line isolated hot atomics to prevent TX/RX false sharing across cores.
     alignas(64) std::atomic<bool> fast_data_ready_{false};
     std::atomic<bool> rekey_requested_{false};
-    std::atomic<uint32_t> rtt_us_{0};
-    std::atomic<int64_t> last_tx_ns_{0};
-    std::atomic<int64_t> last_rx_ns_{0};
-    std::atomic<uint64_t> tx_packets_{0};
-    std::atomic<uint64_t> rx_packets_{0};
-    std::atomic<uint64_t> tx_queue_drops_{0};
     std::atomic<bool> stopped_{false};
+
+    alignas(64) std::atomic<int64_t> last_tx_ns_{0};
+    std::atomic<uint64_t> tx_packets_{0};
+    std::atomic<uint64_t> tx_queue_drops_{0};
+
+    alignas(64) std::atomic<int64_t> last_rx_ns_{0};
+    std::atomic<uint64_t> rx_packets_{0};
+    std::atomic<uint32_t> rtt_us_{0};
+    std::atomic<int64_t> coarse_now_ns_{0};
+
     CompactThread io_thread_;
 };
 

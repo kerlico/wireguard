@@ -46,15 +46,61 @@ inline bool seq_gt_ft(uint32_t a, uint32_t b) noexcept {
     return static_cast<int32_t>(a - b) > 0;
 }
 
+// 64-bit word-wide RFC 1071 ones'-complement accumulator (unrolled 4x = 32 B/iter).
+// End-around carry mod (2^64 - 1) folds cleanly to 16-bit host order and converts to
+// big-endian via a single `ntohs` since 1's-complement addition is byte-swap equivariant.
 uint32_t ones_complement_sum_ft(const uint8_t* data, size_t len, uint32_t sum = 0) noexcept {
+    uint64_t acc = 0;
     size_t i = 0;
-    while (i + 1 < len) {
-        sum += static_cast<uint32_t>((uint16_t(data[i]) << 8) | uint16_t(data[i + 1]));
+    while (i + 32 <= len) {
+        uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+        std::memcpy(&v0, data + i + 0, 8);
+        std::memcpy(&v1, data + i + 8, 8);
+        std::memcpy(&v2, data + i + 16, 8);
+        std::memcpy(&v3, data + i + 24, 8);
+        acc += v0;
+        if (acc < v0) ++acc;
+        acc += v1;
+        if (acc < v1) ++acc;
+        acc += v2;
+        if (acc < v2) ++acc;
+        acc += v3;
+        if (acc < v3) ++acc;
+        i += 32;
+    }
+    while (i + 8 <= len) {
+        uint64_t v = 0;
+        std::memcpy(&v, data + i, 8);
+        acc += v;
+        if (acc < v) ++acc;
+        i += 8;
+    }
+    if (i + 4 <= len) {
+        uint32_t v = 0;
+        std::memcpy(&v, data + i, 4);
+        acc += v;
+        if (acc < v) ++acc;
+        i += 4;
+    }
+    if (i + 2 <= len) {
+        uint16_t v = 0;
+        std::memcpy(&v, data + i, 2);
+        acc += v;
+        if (acc < v) ++acc;
         i += 2;
     }
     if (i < len) {
-        sum += static_cast<uint32_t>(uint16_t(data[i]) << 8);
+        uint8_t tail[2] = {data[i], 0};
+        uint16_t v = 0;
+        std::memcpy(&v, tail, 2);
+        acc += v;
+        if (acc < v) ++acc;
     }
+    acc = (acc & 0xFFFFFFFFu) + (acc >> 32);
+    acc = (acc & 0xFFFFFFFFu) + (acc >> 32);
+    uint32_t s = static_cast<uint32_t>((acc & 0xFFFFu) + (acc >> 16));
+    s = (s & 0xFFFFu) + (s >> 16);
+    sum += static_cast<uint32_t>(ntohs(static_cast<uint16_t>(s)));
     while (sum >> 16) {
         sum = (sum & 0xFFFFu) + (sum >> 16);
     }
@@ -233,18 +279,14 @@ void FakeTcpSession::current_seq_ack(uint32_t& out_seq,
 }
 
 bool FakeTcpSession::on_authenticated_rx(uint32_t seg_seq, size_t payload_len) noexcept {
+    // Called exclusively on the single io_loop thread (single writer).
     const uint32_t seg_end = seg_seq + static_cast<uint32_t>(payload_len);
-    uint32_t cur = rcv_ack_.load(std::memory_order_relaxed);
-    for (;;) {
-        if (!seq_gt_ft(seg_end, cur)) break;
-        if (static_cast<uint32_t>(seg_end - cur) > kMaxAckAdvanceJump) break;
-        if (rcv_ack_.compare_exchange_weak(
-                cur, seg_end, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            break;
-        }
+    const uint32_t cur = rcv_ack_.load(std::memory_order_relaxed);
+    if (seq_gt_ft(seg_end, cur) && static_cast<uint32_t>(seg_end - cur) <= kMaxAckAdvanceJump) {
+        rcv_ack_.store(seg_end, std::memory_order_relaxed);
     }
 
-    uint32_t wnd = rcv_window_.load(std::memory_order_relaxed);
+    const uint32_t wnd = rcv_window_.load(std::memory_order_relaxed);
     const uint32_t dec = static_cast<uint32_t>(payload_len);
     if (wnd <= kFakeTcpRefillThreshold + dec) {
         rcv_window_.store(kFakeTcpDefaultWindow, std::memory_order_relaxed);

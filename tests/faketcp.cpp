@@ -81,6 +81,44 @@ void test_ipv4_and_ipv6_framing_and_checksum() {
     assert(parsed.seq == 0xFFFFFFF0u && parsed.ack == 0x00000010u);
     assert(parsed.payload.size() == sizeof(odd_payload));
     assert(std::memcmp(parsed.payload.data(), odd_payload, sizeof(odd_payload)) == 0);
+
+    // Exhaustive cross-check of 64-bit unrolled checksum vs reference 16-bit byte loop across
+    // odd/even lengths, unaligned buffer offsets, and all-0xFF carry-overflow patterns.
+    auto ref_csum_v4 = [](const uint8_t s4[4], const uint8_t d4[4],
+                          const uint8_t* seg, size_t len) -> uint16_t {
+        uint32_t sum = 0;
+        auto add = [&](const uint8_t* p, size_t n) {
+            for (size_t i = 0; i + 1 < n; i += 2) {
+                sum += (uint32_t(p[i]) << 8) | uint32_t(p[i + 1]);
+            }
+            if (n & 1u) sum += uint32_t(p[n - 1]) << 8;
+        };
+        add(s4, 4);
+        add(d4, 4);
+        sum += 6u + static_cast<uint32_t>(len);
+        add(seg, len);
+        while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+        return static_cast<uint16_t>(~sum & 0xFFFFu);
+    };
+
+    std::vector<uint8_t> raw(1540);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    for (size_t align_off : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(7)}) {
+        for (size_t len : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(7), size_t(8),
+                           size_t(15), size_t(31), size_t(32), size_t(33), size_t(63), size_t(64),
+                           size_t(148), size_t(1420), size_t(1451), size_t(1452)}) {
+            const uint16_t got = compute_faketcp_checksum_v4(src4, dst4, raw.data() + align_off, len);
+            const uint16_t want = ref_csum_v4(src4, dst4, raw.data() + align_off, len);
+            assert(got == want);
+        }
+    }
+    std::vector<uint8_t> ones(1453, 0xFFu);
+    assert(compute_faketcp_checksum_v4(src4, dst4, ones.data() + 1, 1451) ==
+           ref_csum_v4(src4, dst4, ones.data() + 1, 1451));
+    assert(compute_faketcp_checksum_v4(src4, dst4, ones.data(), 1452) ==
+           ref_csum_v4(src4, dst4, ones.data(), 1452));
 }
 
 void test_handshake_glare_rst_immunity_and_wraparound() {
