@@ -1,6 +1,7 @@
 #include "peer_link.hpp"
 
 #include "endpoint.hpp"
+#include "faketcp.hpp"
 #include "ip_stack.hpp"
 #include "kerlico/core/fast_containers.hpp"
 #include "kerlico/core/socket_tune.hpp"
@@ -241,9 +242,15 @@ bool match_allow_list(const std::vector<AllowCidr>& rules,
     return false;
 }
 
+enum class WgTransport : uint8_t {
+    Udp = 0,
+    FakeTcp = 1,
+};
+
 struct ParsedWgLinkConfig {
     std::string name;
     LinkMode mode{LinkMode::Dial};
+    WgTransport transport{WgTransport::Udp};
     std::string address;
     uint16_t port{0};
     std::string listen;
@@ -324,6 +331,7 @@ bool parse_and_validate_wg_link(const LinkSpec& spec,
         return false;
     }
     static const std::set<std::string> kAllowedSettings = {
+        "transport",
         "privateKey", "secretKey", "privateKeyFile",
         "peerPublicKey", "publicKey",
         "presharedKey", "psk", "pskFile",
@@ -358,6 +366,21 @@ bool parse_and_validate_wg_link(const LinkSpec& spec,
     }
 
     const auto& s = spec.settings;
+    if (s.contains("transport")) {
+        if (!s["transport"].is_string()) {
+            error = prefix + "transport must be a string ('udp' or 'faketcp')";
+            return false;
+        }
+        const std::string t = s["transport"].get<std::string>();
+        if (t == "udp") {
+            out.transport = WgTransport::Udp;
+        } else if (t == "faketcp") {
+            out.transport = WgTransport::FakeTcp;
+        } else {
+            error = prefix + "transport must be 'udp' or 'faketcp'";
+            return false;
+        }
+    }
     const bool has_priv_inline_a = s.contains("privateKey");
     const bool has_priv_inline_b = s.contains("secretKey");
     const bool has_priv_file = s.contains("privateKeyFile");
@@ -745,28 +768,109 @@ public:
             return false;
         }
 
-        if (cfg_.mode == LinkMode::Listen || cfg_.mode == LinkMode::Both) {
-            int fam = 0;
-            bool ds = false;
-            const int fd = bind_udp_listener(cfg_.listen, cfg_.listen_port, fam, ds, error);
-            if (fd < 0) {
+        if (cfg_.transport == WgTransport::FakeTcp) {
+            if (cfg_.mode == LinkMode::Listen || cfg_.mode == LinkMode::Both) {
+                faketcp_local_port_ = cfg_.listen_port;
+            } else if (cfg_.listen_port != 0) {
+                faketcp_local_port_ = cfg_.listen_port;
+            } else {
+                uint16_t rp = 0;
+                if (RAND_bytes(reinterpret_cast<uint8_t*>(&rp), sizeof(rp)) != 1) rp = 12345;
+                faketcp_local_port_ = static_cast<uint16_t>(40000u + (rp % 20000u));
+            }
+
+            ResolvedEndpoint peer_ep{};
+            bool has_peer_ep = false;
+            if (cfg_.mode == LinkMode::Dial || cfg_.mode == LinkMode::Both) {
+                has_peer_ep = resolve_udp_endpoint(cfg_.address, cfg_.port, peer_ep);
+                last_dns_resolve_at_ = Clock::now();
+            }
+
+            int fam = AF_INET;
+            std::string bind_ip;
+            if (cfg_.mode == LinkMode::Listen) {
+                ResolvedEndpoint lep{};
+                if (!parse_ip_endpoint(cfg_.listen, 0, lep)) {
+                    wakeup_.reset();
+                    error = "invalid listen IP for faketcp";
+                    return false;
+                }
+                fam = lep.family;
+                bind_ip = cfg_.listen;
+                store_local_ip_if_non_wildcard(lep);
+            } else if (cfg_.mode == LinkMode::Both) {
+                ResolvedEndpoint lep{};
+                if (!parse_ip_endpoint(cfg_.listen, 0, lep)) {
+                    wakeup_.reset();
+                    error = "invalid listen IP for faketcp";
+                    return false;
+                }
+                const bool listen_any_v6 =
+                    (lep.family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&lep.addr.v6.sin6_addr));
+                const bool listen_any_v4 =
+                    (lep.family == AF_INET && lep.addr.v4.sin_addr.s_addr == htonl(INADDR_ANY));
+                if (has_peer_ep && (listen_any_v6 || listen_any_v4)) {
+                    fam = peer_ep.family;
+                    bind_ip = (fam == AF_INET6) ? "::" : "0.0.0.0";
+                } else {
+                    fam = lep.family;
+                    bind_ip = cfg_.listen;
+                    store_local_ip_if_non_wildcard(lep);
+                }
+                if (has_peer_ep && peer_ep.family != fam) {
+                    wakeup_.reset();
+                    error = "faketcp listen IP family does not match peer address family";
+                    return false;
+                }
+            } else {
+                if (!has_peer_ep) {
+                    wakeup_.reset();
+                    error = "faketcp dial mode could not resolve peer address";
+                    return false;
+                }
+                fam = peer_ep.family;
+            }
+
+            const uint16_t filter_peer_port =
+                (cfg_.mode == LinkMode::Listen) ? 0u : cfg_.port;
+            const int raw_fd = open_faketcp_raw_socket(
+                fam, bind_ip, faketcp_local_port_, filter_peer_port, error);
+            if (raw_fd < 0) {
                 wakeup_.reset();
                 return false;
             }
             bound_family_ = fam;
-            bound_dual_stack_ = ds;
-            bound_fd_.store(fd, std::memory_order_release);
-        }
+            bound_dual_stack_ = false;
+            bound_fd_.store(raw_fd, std::memory_order_release);
 
-        if (cfg_.mode == LinkMode::Dial || cfg_.mode == LinkMode::Both) {
-            ResolvedEndpoint ep{};
-            if (resolve_udp_endpoint(cfg_.address, cfg_.port, ep)) {
-                peer_endpoint_.update_if_changed(&ep.addr.sa, ep.len);
-                if (cfg_.mode == LinkMode::Dial) {
-                    (void)dial_sockets_.ensure(ep.family, wakeup_);
-                }
+            if (has_peer_ep) {
+                peer_endpoint_.update_if_changed(&peer_ep.addr.sa, peer_ep.len);
+                refresh_faketcp_local_ip(peer_ep.addr, peer_ep.len);
             }
-            last_dns_resolve_at_ = Clock::now();
+        } else {
+            if (cfg_.mode == LinkMode::Listen || cfg_.mode == LinkMode::Both) {
+                int fam = 0;
+                bool ds = false;
+                const int fd = bind_udp_listener(cfg_.listen, cfg_.listen_port, fam, ds, error);
+                if (fd < 0) {
+                    wakeup_.reset();
+                    return false;
+                }
+                bound_family_ = fam;
+                bound_dual_stack_ = ds;
+                bound_fd_.store(fd, std::memory_order_release);
+            }
+
+            if (cfg_.mode == LinkMode::Dial || cfg_.mode == LinkMode::Both) {
+                ResolvedEndpoint ep{};
+                if (resolve_udp_endpoint(cfg_.address, cfg_.port, ep)) {
+                    peer_endpoint_.update_if_changed(&ep.addr.sa, ep.len);
+                    if (cfg_.mode == LinkMode::Dial) {
+                        (void)dial_sockets_.ensure(ep.family, wakeup_);
+                    }
+                }
+                last_dns_resolve_at_ = Clock::now();
+            }
         }
 
         bgp_stack_ = std::make_unique<stack::UserSpaceStack>(
@@ -795,6 +899,8 @@ public:
     }
 
     uint16_t effective_mtu() const override { return cfg_.mtu; }
+
+    bool is_datagram_transport() const noexcept override { return true; }
 
     void set_packet_sink(PacketSinkFn sink) override {
         std::lock_guard<std::mutex> lock(cb_mu_);
@@ -949,10 +1055,115 @@ private:
     };
 
     int select_tx_fd(int dest_family) const noexcept {
+        if (cfg_.transport == WgTransport::FakeTcp) {
+            return (dest_family == bound_family_)
+                       ? bound_fd_.load(std::memory_order_acquire)
+                       : -1;
+        }
         if (cfg_.mode == LinkMode::Dial) {
             return dial_sockets_.fd(dest_family);
         }
         return bound_fd_.load(std::memory_order_acquire);
+    }
+
+    void store_faketcp_local_ip(const uint8_t ip[16]) noexcept {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        std::memcpy(&lo, ip, 8);
+        std::memcpy(&hi, ip + 8, 8);
+        const uint32_t seq = faketcp_local_ip_seq_.load(std::memory_order_relaxed);
+        faketcp_local_ip_seq_.store(seq + 1u, std::memory_order_release);
+        faketcp_local_ip_lo_.store(lo, std::memory_order_relaxed);
+        faketcp_local_ip_hi_.store(hi, std::memory_order_relaxed);
+        faketcp_local_ip_seq_.store(seq + 2u, std::memory_order_release);
+        faketcp_has_local_ip_.store(true, std::memory_order_release);
+    }
+
+    bool load_faketcp_local_ip(uint8_t out_ip[16]) const noexcept {
+        if (!faketcp_has_local_ip_.load(std::memory_order_acquire)) return false;
+        for (int tries = 0; tries < 8; ++tries) {
+            const uint32_t s1 = faketcp_local_ip_seq_.load(std::memory_order_acquire);
+            if (s1 & 1u) continue;
+            const uint64_t lo = faketcp_local_ip_lo_.load(std::memory_order_relaxed);
+            const uint64_t hi = faketcp_local_ip_hi_.load(std::memory_order_relaxed);
+            const uint32_t s2 = faketcp_local_ip_seq_.load(std::memory_order_acquire);
+            if (s1 == s2) {
+                std::memcpy(out_ip, &lo, 8);
+                std::memcpy(out_ip + 8, &hi, 8);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void store_local_ip_if_non_wildcard(const ResolvedEndpoint& lep) noexcept {
+        uint8_t ip[16]{};
+        if (lep.family == AF_INET) {
+            if (lep.addr.v4.sin_addr.s_addr == htonl(INADDR_ANY)) return;
+            std::memcpy(ip, &lep.addr.v4.sin_addr, 4);
+            store_faketcp_local_ip(ip);
+        } else if (lep.family == AF_INET6) {
+            if (IN6_IS_ADDR_UNSPECIFIED(&lep.addr.v6.sin6_addr)) return;
+            std::memcpy(ip, &lep.addr.v6.sin6_addr, 16);
+            store_faketcp_local_ip(ip);
+        }
+    }
+
+    void refresh_faketcp_local_ip(const SockAddr& peer, socklen_t peer_len) noexcept {
+        uint8_t probed[16]{};
+        if (probe_local_ip_for_peer(peer, peer_len, probed)) {
+            store_faketcp_local_ip(probed);
+        }
+    }
+
+    static bool extract_dst_ip_port(const SockAddr& dst,
+                                    bool& is_v6,
+                                    uint8_t ip_out[16],
+                                    uint16_t& port_out) noexcept {
+        std::memset(ip_out, 0, 16);
+        if (dst.sa.sa_family == AF_INET) {
+            is_v6 = false;
+            std::memcpy(ip_out, &dst.v4.sin_addr, 4);
+            port_out = ntohs(dst.v4.sin_port);
+            return port_out != 0;
+        }
+        if (dst.sa.sa_family == AF_INET6) {
+            is_v6 = true;
+            std::memcpy(ip_out, &dst.v6.sin6_addr, 16);
+            port_out = ntohs(dst.v6.sin6_port);
+            return port_out != 0;
+        }
+        return false;
+    }
+
+    bool send_faketcp_control(int fd,
+                              uint32_t seq,
+                              uint32_t ack,
+                              uint8_t flags,
+                              const SockAddr& dst,
+                              socklen_t dst_len) noexcept {
+        (void)dst_len;
+        if (fd < 0) return false;
+        bool is_v6 = false;
+        uint8_t dst_ip[16]{};
+        uint16_t dst_port = 0;
+        if (!extract_dst_ip_port(dst, is_v6, dst_ip, dst_port)) return false;
+        uint8_t local_ip[16]{};
+        if (!load_faketcp_local_ip(local_ip)) return false;
+
+        alignas(8) uint8_t seg[kFakeTcpSynHdrLen + 8];
+        const size_t seg_len = build_faketcp_segment(
+            is_v6, local_ip, dst_ip, faketcp_local_port_, dst_port,
+            seq, ack, flags, nullptr, 0, seg, sizeof(seg));
+        if (seg_len == 0) return false;
+
+        socklen_t raw_len = 0;
+        const SockAddr raw_dst = make_raw_dest_addr(dst, raw_len);
+        ssize_t n = 0;
+        do {
+            n = ::sendto(fd, seg, seg_len, MSG_DONTWAIT, &raw_dst.sa, raw_len);
+        } while (n < 0 && errno == EINTR);
+        return n >= 0;
     }
 
     bool send_raw_datagram(int fd,
@@ -962,6 +1173,41 @@ private:
                            socklen_t raw_len,
                            bool allow_wave_batch) noexcept {
         if (fd < 0 || data == nullptr || len == 0) return false;
+
+        if (cfg_.transport == WgTransport::FakeTcp) {
+            bool is_v6 = false;
+            uint8_t dst_ip[16]{};
+            uint16_t dst_port = 0;
+            if (!extract_dst_ip_port(raw_dst, is_v6, dst_ip, dst_port)) return false;
+            uint8_t local_ip[16]{};
+            if (!load_faketcp_local_ip(local_ip)) return false;
+
+            uint32_t seq = 0;
+            uint32_t ack = 0;
+            faketcp_session_.allocate_tx_seq_ack(len, seq, ack);
+
+            alignas(8) uint8_t seg_buf[kFakeTcpHdrLen + kMaxWgLinkMtu + kMinTransportSize + 48];
+            const size_t seg_len = build_faketcp_segment(
+                is_v6, local_ip, dst_ip, faketcp_local_port_, dst_port,
+                seq, ack, static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck),
+                data, len, seg_buf, sizeof(seg_buf));
+            if (seg_len == 0) return false;
+
+            socklen_t tx_len = 0;
+            const SockAddr tx_dst = make_raw_dest_addr(raw_dst, tx_len);
+            ssize_t n = 0;
+            do {
+                n = ::sendto(fd, seg_buf, seg_len, MSG_DONTWAIT, &tx_dst.sa, tx_len);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+                    tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            return true;
+        }
+
         SockAddr dst = raw_dst;
         socklen_t dst_len = raw_len;
         if (cfg_.mode != LinkMode::Dial) {
@@ -1039,38 +1285,85 @@ private:
 
 #ifdef __linux__
         if (is_user_data && PeerLinkTxWave::active()) {
+            const size_t tcp_prefix =
+                (cfg_.transport == WgTransport::FakeTcp) ? kFakeTcpHdrLen : 0u;
             const size_t max_need =
-                kTransportHeaderSize + ((ip_packet.size() + 15u) & ~size_t(15u)) + kTagSize;
-            if (max_need <= wire_cap &&
+                tcp_prefix + kTransportHeaderSize +
+                ((ip_packet.size() + 15u) & ~size_t(15u)) + kTagSize;
+            if (max_need <= wire_cap + kFakeTcpHdrLen &&
                 PeerLinkTxWave::register_flush_hook(&flush_tls_wave_tx_batch)) {
                 auto& batch = tls_wave_tx_batch();
                 std::span<uint8_t> dst_buf = batch.prepare(fd, max_need);
                 if (dst_buf.size() >= max_need) {
-                    std::span<uint8_t> sealed = seal_transport_packet_direct(
-                        sess->peer_index, counter, *sess->aead,
-                        ip_packet.data(), ip_packet.size(), cfg_.mtu,
-                        dst_buf.data(), dst_buf.size());
-                    if (sealed.empty()) return false;
-                    sealed[1] = cfg_.reserved[0];
-                    sealed[2] = cfg_.reserved[1];
-                    sealed[3] = cfg_.reserved[2];
-                    SockAddr adj_dst = dst;
-                    socklen_t adj_len = dst_len;
-                    if (cfg_.mode != LinkMode::Dial) {
-                        adapt_dest_for_socket(bound_family_, bound_dual_stack_, adj_dst, adj_len);
-                    }
-                    batch.commit(fd, sealed.size(), adj_dst, adj_len);
-                    tx_packets_.fetch_add(1, std::memory_order_relaxed);
-                    if (uplink_bytes_counter_) {
-                        uplink_bytes_counter_->fetch_add(ip_packet.size(), std::memory_order_relaxed);
-                    }
-                    last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
-                    if (sess->needs_rekey(now, std::chrono::seconds(cfg_.rekey_after_sec), counter)) {
-                        if (!rekey_requested_.exchange(true, std::memory_order_acq_rel)) {
-                            wakeup_.signal();
+                    if (cfg_.transport == WgTransport::FakeTcp) {
+                        bool is_v6 = false;
+                        uint8_t dst_ip[16]{};
+                        uint16_t dst_port = 0;
+                        uint8_t local_ip[16]{};
+                        if (extract_dst_ip_port(dst, is_v6, dst_ip, dst_port) &&
+                            load_faketcp_local_ip(local_ip)) {
+                            std::span<uint8_t> sealed = seal_transport_packet_direct(
+                                sess->peer_index, counter, *sess->aead,
+                                ip_packet.data(), ip_packet.size(), cfg_.mtu,
+                                dst_buf.data() + kFakeTcpHdrLen,
+                                dst_buf.size() - kFakeTcpHdrLen);
+                            if (sealed.empty()) return false;
+                            sealed[1] = cfg_.reserved[0];
+                            sealed[2] = cfg_.reserved[1];
+                            sealed[3] = cfg_.reserved[2];
+                            uint32_t seq = 0;
+                            uint32_t ack = 0;
+                            faketcp_session_.allocate_tx_seq_ack(sealed.size(), seq, ack);
+                            const size_t seg_len = build_faketcp_segment(
+                                is_v6, local_ip, dst_ip, faketcp_local_port_, dst_port,
+                                seq, ack, static_cast<uint8_t>(kFakeTcpPsh | kFakeTcpAck),
+                                dst_buf.data() + kFakeTcpHdrLen, sealed.size(),
+                                dst_buf.data(), dst_buf.size());
+                            if (seg_len == 0) return false;
+                            socklen_t adj_len = 0;
+                            const SockAddr adj_dst = make_raw_dest_addr(dst, adj_len);
+                            batch.commit(fd, seg_len, adj_dst, adj_len);
+                            tx_packets_.fetch_add(1, std::memory_order_relaxed);
+                            if (uplink_bytes_counter_) {
+                                uplink_bytes_counter_->fetch_add(ip_packet.size(),
+                                                                 std::memory_order_relaxed);
+                            }
+                            last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                            if (sess->needs_rekey(now, std::chrono::seconds(cfg_.rekey_after_sec),
+                                                  counter)) {
+                                if (!rekey_requested_.exchange(true, std::memory_order_acq_rel)) {
+                                    wakeup_.signal();
+                                }
+                            }
+                            return true;
                         }
+                    } else {
+                        std::span<uint8_t> sealed = seal_transport_packet_direct(
+                            sess->peer_index, counter, *sess->aead,
+                            ip_packet.data(), ip_packet.size(), cfg_.mtu,
+                            dst_buf.data(), dst_buf.size());
+                        if (sealed.empty()) return false;
+                        sealed[1] = cfg_.reserved[0];
+                        sealed[2] = cfg_.reserved[1];
+                        sealed[3] = cfg_.reserved[2];
+                        SockAddr adj_dst = dst;
+                        socklen_t adj_len = dst_len;
+                        if (cfg_.mode != LinkMode::Dial) {
+                            adapt_dest_for_socket(bound_family_, bound_dual_stack_, adj_dst, adj_len);
+                        }
+                        batch.commit(fd, sealed.size(), adj_dst, adj_len);
+                        tx_packets_.fetch_add(1, std::memory_order_relaxed);
+                        if (uplink_bytes_counter_) {
+                            uplink_bytes_counter_->fetch_add(ip_packet.size(), std::memory_order_relaxed);
+                        }
+                        last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                        if (sess->needs_rekey(now, std::chrono::seconds(cfg_.rekey_after_sec), counter)) {
+                            if (!rekey_requested_.exchange(true, std::memory_order_acq_rel)) {
+                                wakeup_.signal();
+                            }
+                        }
+                        return true;
                     }
-                    return true;
                 }
             }
         }
@@ -1446,19 +1739,19 @@ private:
         return true;
     }
 
-    void handle_datagram(uint8_t* data,
+    bool handle_datagram(uint8_t* data,
                          size_t len,
                          const sockaddr_storage& from,
                          socklen_t from_len,
                          int rx_fd) {
-        if (len < 4) return;
+        if (len < 4) return false;
         if (!cfg_.allow_from.empty() && !match_allow_list(cfg_.allow_from, from, from_len)) {
-            return;
+            return false;
         }
 
         const uint8_t msg_type = data[0];
         if (msg_type == 4) {
-            if (len < kMinTransportSize) return;
+            if (len < kMinTransportSize) return false;
             const uint32_t recv_idx = read_le32(data + 4);
 
             std::shared_ptr<ActiveSession> matched;
@@ -1471,25 +1764,26 @@ private:
             } else if (previous_ && previous_->local_index == recv_idx) {
                 matched = previous_;
             } else {
-                return;
+                return false;
             }
 
             const auto now = Clock::now();
             if (!matched->aead ||
                 (now - matched->established_at) >= std::chrono::seconds(cfg_.reject_after_sec)) {
-                return;
+                return false;
             }
 
             std::span<const uint8_t> plaintext;
             if (!open_transport_packet_direct(
                     matched->local_index, *matched->aead, matched->replay,
                     data, len, plaintext)) {
-                return;
+                return false;
             }
 
             // Authenticated packet: update roaming endpoint and liveness timestamps.
             peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
             last_rx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            faketcp_wg_retries_ = 0;
 
             if (promote_next) {
                 previous_ = active_;
@@ -1498,18 +1792,18 @@ private:
             }
 
             if (plaintext.empty()) {
-                return;  // WireGuard keepalive.
+                return true;  // WireGuard keepalive.
             }
 
             passive_ka_pending_ = true;
             std::span<const uint8_t> ip_pkt;
-            if (!trim_wg_ip_padding(plaintext, ip_pkt)) return;
+            if (!trim_wg_ip_padding(plaintext, ip_pkt)) return true;
 
             if (is_internal_bgp_packet(ip_pkt)) {
                 if (bgp_stack_) {
                     bgp_stack_->receive_ip_packet(0, ip_pkt.data(), ip_pkt.size());
                 }
-                return;
+                return true;
             }
 
             rx_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -1525,28 +1819,29 @@ private:
             if (sink) {
                 sink(ip_pkt);
             }
-            return;
+            return true;
         }
 
         if (msg_type == 1 && len == kInitiationSize) {
             if (!verify_initiation_mac1_with_key(mac1_key_local_, data, len)) {
-                return;
+                return false;
             }
             auto parsed = verify_and_extract_peer(
                 cfg_.local_private, cfg_.local_public, data, len);
             if (!parsed.has_value() || parsed->initiator_static != cfg_.peer_public) {
-                return;
+                return false;
             }
 
             const uint32_t resp_idx = allocate_index();
             auto accepted = respond_handshake(
                 cfg_.local_private, *parsed, cfg_.psk, last_peer_tai64n_, resp_idx);
-            if (!accepted.has_value()) return;
-            if (!accepted->session.keys.init_aead()) return;
+            if (!accepted.has_value()) return false;
+            if (!accepted->session.keys.init_aead()) return false;
 
             last_peer_tai64n_ = accepted->tai64n;
             peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
             last_rx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            faketcp_wg_retries_ = 0;
 
             accepted->response_wire[1] = cfg_.reserved[0];
             accepted->response_wire[2] = cfg_.reserved[1];
@@ -1576,14 +1871,14 @@ private:
                 // Keep current active session until initiator confirms with first Type 4.
                 next_ = std::move(sess);
             }
-            return;
+            return true;
         }
 
         if (msg_type == 2 && len == kResponseSize) {
-            if (!pending_init_.has_value()) return;
+            if (!pending_init_.has_value()) return false;
             auto completed = complete_handshake(pending_init_->state, data, len);
-            if (!completed.has_value()) return;
-            if (!completed->keys.init_aead()) return;
+            if (!completed.has_value()) return false;
+            if (!completed->keys.init_aead()) return false;
 
             const auto now = Clock::now();
             const auto rtt = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1594,6 +1889,7 @@ private:
 
             peer_endpoint_.update_if_changed(reinterpret_cast<const sockaddr*>(&from), from_len);
             last_rx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            faketcp_wg_retries_ = 0;
 
             auto sess = std::make_shared<ActiveSession>();
             sess->local_index = completed->local_index;
@@ -1609,11 +1905,11 @@ private:
 
             // Confirm the new session immediately so the responder promotes its `next_`.
             send_keepalive_on_io(sess);
-            return;
+            return true;
         }
 
         if (msg_type == 3 && len == kCookieReplySize) {
-            if (!pending_init_.has_value()) return;
+            if (!pending_init_.has_value()) return false;
             uint32_t rx_idx = 0;
             auto cookie = consume_cookie_reply(
                 cfg_.peer_public, pending_init_->state.last_mac1, data, len, &rx_idx);
@@ -1621,6 +1917,124 @@ private:
                 cookie_ = *cookie;
                 cookie_received_at_ = Clock::now();
                 cookie_valid_ = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void handle_faketcp_packet(uint8_t* raw_data,
+                               size_t raw_len,
+                               const sockaddr_storage& from,
+                               socklen_t from_len,
+                               int rx_fd) {
+        uint8_t local_v6_fallback[16]{};
+        const bool is_v6 = (bound_family_ == AF_INET6);
+        if (is_v6 && !load_faketcp_local_ip(local_v6_fallback)) {
+            SockAddr probe_peer{};
+            std::memcpy(&probe_peer.sa, &from, std::min<size_t>(sizeof(probe_peer), from_len));
+            if (probe_local_ip_for_peer(probe_peer, from_len, local_v6_fallback)) {
+                store_faketcp_local_ip(local_v6_fallback);
+            }
+        }
+
+        uint8_t src_ip[16]{};
+        uint8_t dst_ip[16]{};
+        const uint8_t* tcp_ptr = nullptr;
+        size_t tcp_len = 0;
+        if (!extract_raw_tcp_frame(bound_family_, raw_data, raw_len, from, from_len,
+                                   local_v6_fallback, src_ip, dst_ip, tcp_ptr, tcp_len)) {
+            return;
+        }
+
+        ParsedFakeTcp parsed{};
+        if (!parse_faketcp_segment(is_v6, src_ip, dst_ip, tcp_ptr, tcp_len, parsed,
+                                   /*verify_checksum=*/true)) {
+            return;
+        }
+        if (parsed.dst_port != faketcp_local_port_) return;
+        if ((cfg_.mode == LinkMode::Dial || cfg_.mode == LinkMode::Both) &&
+            parsed.src_port != cfg_.port) {
+            return;
+        }
+
+        sockaddr_storage from_with_port{};
+        socklen_t from_wp_len = 0;
+        if (!is_v6) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(&from_with_port);
+            sin->sin_family = AF_INET;
+            std::memcpy(&sin->sin_addr, src_ip, 4);
+            sin->sin_port = htons(parsed.src_port);
+            from_wp_len = sizeof(sockaddr_in);
+        } else {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&from_with_port);
+            sin6->sin6_family = AF_INET6;
+            std::memcpy(&sin6->sin6_addr, src_ip, 16);
+            sin6->sin6_port = htons(parsed.src_port);
+            from_wp_len = sizeof(sockaddr_in6);
+        }
+
+        if (!cfg_.allow_from.empty() &&
+            !match_allow_list(cfg_.allow_from, from_with_port, from_wp_len)) {
+            return;
+        }
+
+        // In Dial/Both mode, reject control packets from unexpected source IPs.
+        SockAddr cur_peer{};
+        socklen_t cur_peer_len = 0;
+        const bool has_cur_peer = peer_endpoint_.load(cur_peer, cur_peer_len);
+        bool matches_cur_peer_ip = false;
+        if (has_cur_peer) {
+            if (!is_v6 && cur_peer.sa.sa_family == AF_INET) {
+                matches_cur_peer_ip = (std::memcmp(&cur_peer.v4.sin_addr, src_ip, 4) == 0);
+            } else if (is_v6 && cur_peer.sa.sa_family == AF_INET6) {
+                matches_cur_peer_ip = (std::memcmp(&cur_peer.v6.sin6_addr, src_ip, 16) == 0);
+            }
+        }
+        if ((cfg_.mode == LinkMode::Dial || cfg_.mode == LinkMode::Both) &&
+            has_cur_peer && !matches_cur_peer_ip) {
+            return;
+        }
+
+        if (!is_v6) {
+            store_faketcp_local_ip(dst_ip);
+        }
+
+        const auto now = Clock::now();
+        const int64_t lrx = last_rx_ns_.load(std::memory_order_relaxed);
+        const bool peer_silent = (lrx == 0) || ((steady_now_ns() - lrx) >= 2'000'000'000LL);
+        const bool allow_reopen_syn = !active_ || matches_cur_peer_ip || peer_silent;
+        const bool was_established = faketcp_session_.is_established();
+        const FakeTcpHandshakeAction act =
+            faketcp_session_.on_rx_control(parsed, allow_reopen_syn, now);
+
+        if (act.send) {
+            SockAddr reply_dst{};
+            std::memcpy(&reply_dst.sa, &from_with_port, from_wp_len);
+            if ((parsed.flags & kFakeTcpSyn) != 0) {
+                peer_endpoint_.update_if_changed(
+                    reinterpret_cast<const sockaddr*>(&from_with_port), from_wp_len);
+                if (is_v6) {
+                    refresh_faketcp_local_ip(reply_dst, from_wp_len);
+                }
+            }
+            if (send_faketcp_control(rx_fd, act.seq, act.ack, act.flags, reply_dst, from_wp_len)) {
+                last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            }
+            if (!was_established && faketcp_session_.is_established() && !active_) {
+                (void)start_handshake_initiation(now);
+            }
+        }
+
+        if (!parsed.payload.empty()) {
+            const ptrdiff_t pay_off = parsed.payload.data() - raw_data;
+            if (pay_off >= 0 &&
+                static_cast<size_t>(pay_off) + parsed.payload.size() <= raw_len) {
+                uint8_t* mut_pay = raw_data + pay_off;
+                if (handle_datagram(mut_pay, parsed.payload.size(),
+                                    from_with_port, from_wp_len, rx_fd)) {
+                    faketcp_session_.on_authenticated_rx(parsed.seq, parsed.payload.size());
+                }
             }
         }
     }
@@ -1655,7 +2069,9 @@ private:
                 ResolvedEndpoint ep{};
                 if (resolve_udp_endpoint(cfg_.address, cfg_.port, ep)) {
                     peer_endpoint_.update_if_changed(&ep.addr.sa, ep.len);
-                    if (cfg_.mode == LinkMode::Dial) {
+                    if (cfg_.transport == WgTransport::FakeTcp) {
+                        refresh_faketcp_local_ip(ep.addr, ep.len);
+                    } else if (cfg_.mode == LinkMode::Dial) {
                         (void)dial_sockets_.ensure(ep.family, wakeup_);
                     }
                 }
@@ -1692,9 +2108,53 @@ private:
             }
         }
 
+        // For Fake-TCP, complete synthetic TCP 3-way handshake before sending WG Type 1,
+        // and send periodic idle ACK keepalives so stateful firewalls retain TCP state.
+        if (cfg_.transport == WgTransport::FakeTcp) {
+            SockAddr dst{};
+            socklen_t dst_len = 0;
+            const bool has_dst = peer_endpoint_.load(dst, dst_len);
+            const int fd = has_dst ? select_tx_fd(dst.sa.sa_family) : -1;
+            const bool can_send_syn =
+                (cfg_.mode == LinkMode::Dial) ||
+                (cfg_.mode == LinkMode::Both &&
+                 (prefer_initiate_ ||
+                  (now - boot_time_) >= std::chrono::milliseconds(kBothNonPreferredDelayMs)));
+
+            if (!faketcp_session_.is_established()) {
+                if (can_send_syn && has_dst && fd >= 0 &&
+                    (faketcp_session_.state() == FakeTcpState::Idle ||
+                     faketcp_session_.needs_syn_retry(now))) {
+                    const auto act = faketcp_session_.initiate_syn(now);
+                    if (act.send &&
+                        send_faketcp_control(fd, act.seq, act.ack, act.flags, dst, dst_len)) {
+                        last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                    }
+                }
+                need_init = false;
+            } else if (has_dst && fd >= 0 &&
+                       faketcp_session_.needs_keepalive_ack(
+                           now, last_tx_ns_.load(std::memory_order_relaxed))) {
+                uint32_t seq = 0;
+                uint32_t ack = 0;
+                faketcp_session_.current_seq_ack(seq, ack);
+                if (send_faketcp_control(fd, seq, ack, kFakeTcpAck, dst, dst_len)) {
+                    last_tx_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+                }
+            }
+        }
+
         if (need_init) {
             if (!pending_init_.has_value() || (now - pending_init_->sent_at) >= retry_interval) {
-                (void)start_handshake_initiation(now);
+                if (cfg_.transport == WgTransport::FakeTcp && ++faketcp_wg_retries_ >= 3 &&
+                    cfg_.mode != LinkMode::Listen) {
+                    // Re-establish synthetic TCP state in case middlebox conntrack expired.
+                    faketcp_wg_retries_ = 0;
+                    faketcp_session_.reset();
+                    pending_init_.reset();
+                } else {
+                    (void)start_handshake_initiation(now);
+                }
             }
         }
 
@@ -1740,7 +2200,7 @@ private:
 
             int sock_fds[2]{-1, -1};
             size_t nsocks = 0;
-            if (cfg_.mode == LinkMode::Dial) {
+            if (cfg_.transport == WgTransport::Udp && cfg_.mode == LinkMode::Dial) {
                 const int fd4 = dial_sockets_.fd(AF_INET);
                 const int fd6 = dial_sockets_.fd(AF_INET6);
                 if (fd4 >= 0) sock_fds[nsocks++] = fd4;
@@ -1785,7 +2245,11 @@ private:
                                 sfd,
                                 [this, sfd](uint8_t* data, size_t len,
                                             const sockaddr_storage& from, socklen_t from_len) {
-                                    this->handle_datagram(data, len, from, from_len, sfd);
+                                    if (cfg_.transport == WgTransport::FakeTcp) {
+                                        this->handle_faketcp_packet(data, len, from, from_len, sfd);
+                                    } else {
+                                        (void)this->handle_datagram(data, len, from, from_len, sfd);
+                                    }
                                 });
                             if (!full || stopped_.load(std::memory_order_acquire)) break;
                         }
@@ -1811,6 +2275,13 @@ private:
     std::atomic<int> bound_fd_{-1};
     int bound_family_{0};
     bool bound_dual_stack_{false};
+    uint16_t faketcp_local_port_{0};
+    uint32_t faketcp_wg_retries_{0};
+    FakeTcpSession faketcp_session_;
+    std::atomic<bool> faketcp_has_local_ip_{false};
+    std::atomic<uint32_t> faketcp_local_ip_seq_{0};
+    std::atomic<uint64_t> faketcp_local_ip_lo_{0};
+    std::atomic<uint64_t> faketcp_local_ip_hi_{0};
     LandingSockets dial_sockets_;
     LandingAtomicEndpoint peer_endpoint_;
 

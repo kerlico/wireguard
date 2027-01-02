@@ -8,7 +8,7 @@
 
 落地拨号器 `make_wg_landing` 支持 Cloudflare WARP 的 `reserved` 字节。WireGuard 不支持 TCP 承载。对端漫游时更新其端点，不为每个地址单独保留绑定状态。
 
-`make_wg_peer_link` 将同一标准 `Noise_IKpsk2` UDP 协议接入 Kerlico BGP 组网的 `PeerLink`（`links.<name>.protocol: "wireguard"` 或 `"wg"`）。业务报文直接以类型 4 传输数据报穿过隧道，无外层 TCP 封装；链路的 `BgpByteChannel` 运行在同一隧道内的 RFC 3927 链路本地 TCP 连接（`169.254.254.1` ↔ `169.254.254.2`，端口 `179`）上，角色由双方静态公钥字节序确定性分配。
+`make_wg_peer_link` 将同一标准 `Noise_IKpsk2` 协议接入 Kerlico BGP 组网的 `PeerLink`（`links.<name>.protocol: "wireguard"` 或 `"wg"`）。业务报文直接以类型 4 传输数据报穿过隧道，支持 UDP（`transport: "udp"`，默认）或 Linux Fake-TCP（`transport: "faketcp"`，基于 `SOCK_RAW(IPPROTO_TCP)` 实现模拟 `SYN`/`SYN|ACK`/`ACK` 握手、单调递增序号/确认号、cBPF 端口过滤且无外层 TCP 重传）。链路的 `BgpByteChannel` 运行在同一隧道内的 RFC 3927 链路本地 TCP 连接（`169.254.254.1` ↔ `169.254.254.2`，端口 `179`）上，角色由双方静态公钥字节序确定性分配。
 
 ## 2. 互操作性
 
@@ -53,7 +53,8 @@ flowchart TB
 | `src/wg.cpp/.hpp` | Noise 握手、KDF、自行实现的 BLAKE2s（RFC 7693）、传输层 AEAD、防重放窗口和 `WgPeerAccount` |
 | `src/inbound.cpp` | `WgInbound` 负责 UDP 监听、握手、对端表和内层报文分发 |
 | `src/landing.cpp` | `make_wg_landing` 创建客户端 Noise_IKpsk2 拨号器 |
-| `src/peer_link.cpp/.hpp` | `WgPeerLink` 实现标准 WireGuard UDP `PeerLink`（`dial`/`listen`/`both`）、`PeerLinkTxWave` `sendmmsg` 批量发送及隧道内链路本地 BGP TCP 通道（`169.254.254.{1,2}:179`） |
+| `src/peer_link.cpp/.hpp` | `WgPeerLink` 实现 WireGuard UDP 与 Fake-TCP `PeerLink`（`dial`/`listen`/`both`）、`PeerLinkTxWave` `sendmmsg` 批量发送及隧道内链路本地 BGP TCP 通道（`169.254.254.{1,2}:179`） |
+| `src/faketcp.cpp/.hpp` | 独立实现的 RFC 9293 Fake-TCP 报文封装、IPv4/IPv6 校验和、模拟三次握手状态机以及 Linux `SOCK_RAW(IPPROTO_TCP)` 与 cBPF `SO_ATTACH_FILTER` 传输辅助 |
 | `src/udp_io.cpp/.hpp` | `LandingSockets` 在 `session_mutex_` 保护下为每个地址族按需打开一个非阻塞 UDP 套接字。发布新描述符后唤醒 I/O 线程。I/O 与 DNS 线程退出且 IP 栈关闭所有流后，隧道再关闭两个套接字。 |
 | `src/udp_io.cpp/.hpp` | 两种角色共用的 `UdpReceiver` 和 Linux 专用的 `TxBatch`。各接收线程独占自己的缓冲区。若无法切换到非阻塞模式，入站和落地端都会关闭套接字。`IoWakeup` 在两次轮询间排空通知，读取线程退出后才释放管道。 |
 | `src/endpoint.cpp/.hpp` | 解析 IP 字面量和带作用域的地址、检查候选端点、读写 `EndpointSnapshot`。只有入站读取线程更新 `AtomicEndpoint`，`LandingAtomicEndpoint` 则将并发写入串行化。 |
@@ -181,6 +182,7 @@ flowchart TB
 
 | 字段 | 类型 | 默认值 | 别名 | 说明 |
 |---|---|---|---|---|
+| `transport` | 字符串 | `"udp"` | — | 外层传输载体：`"udp"` 或 `"faketcp"`（Linux `SOCK_RAW(IPPROTO_TCP)`，需 `CAP_NET_RAW` 并在主机防火墙丢弃本链路端口内核出站 `RST`） |
 | `privateKeyFile` | 字符串 | — | — | `0600` 权限普通文件路径，内含 32 字节 Base64/Hex 私钥（与 `privateKey` 互斥） |
 | `privateKey` | 字符串 | — | `secretKey` | 内联 32 字节 Base64/Hex 私钥 |
 | `peerPublicKey` | 字符串 | 必填 | `publicKey` | 远端静态 X25519 公钥（不可与本端公钥相同） |
@@ -206,6 +208,7 @@ flowchart TB
 | `wg_rank1` | 按地址族创建与复用套接字、首次发布时唤醒轮询线程、描述符回收、唤醒通知的排空和管道重新打开 |
 | `wg_rank1` | 计数器耗尽、并发回复、对端更新、上一代与待确认会话处理、接收期间撤销和同一落地上的并发写入 |
 | `wg_peer_link` | 链路配置校验与 `0600` 密钥文件权限检查、`allowFrom` 白名单、`dial` ↔ `listen` 与 `both` ↔ `both` 握手、`PeerLinkTxWave` 批量发送、带内 `BgpByteChannel` 收发与 `reset_session()` 恢复，以及完整 `OverlayRouter` BGP 会话跨越无损 WireGuard 换钥 |
+| `wg_faketcp` | Fake-TCP IPv4/IPv6 封装、原地零拷贝校验和、模拟三次握手、并发握手冲突处理、抗伪造 `RST`、单调序号/确认号跟踪以及 `settings.transport` 校验 |
 
 ## 10. 性能
 

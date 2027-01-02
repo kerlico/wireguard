@@ -7,7 +7,7 @@
 - `Noise_IKpsk2` 使用模块内实现的 BLAKE2s（RFC 7693）和 TAI64N 握手时间戳，每个传输会话都有独立的防重放窗口。
 - 模块与 OpenVPN 共用 SDK 的用户态 IPv4/IPv6 协议栈。协议栈把 TCP 和 UDP 流交给 `kerlico-outbound`，在本地应答 ICMP Echo。每个对端的 `allowedIPs` 限制隧道内的源地址。空列表拒绝所有内层报文。
 - 落地拨号支持 Cloudflare WARP 的 `reserved` 字节。
-- 组网 `links` 直接以标准类型 4 传输数据报承载 L3 IPv4/IPv6 报文（支持 `dial`、`listen` 与 `both` 模式），并在同一隧道内通过链路本地 TCP（`169.254.254.{1,2}:179`）承载带内 BGP 通道，常规 WireGuard 换钥不中断 BGP 会话。
+- 组网 `links` 直接以标准类型 4 传输数据报承载 L3 IPv4/IPv6 报文，支持 UDP 或 Linux Fake-TCP（`settings.transport: "faketcp"`，基于 `SOCK_RAW(IPPROTO_TCP)` 构造模拟三次握手且无外层 TCP 重传）及 `dial`、`listen`、`both` 模式，并在同一隧道内通过链路本地 TCP（`169.254.254.{1,2}:179`）承载带内 BGP 通道，常规 WireGuard 换钥不中断 BGP 会话。
 
 ## 构建与测试
 

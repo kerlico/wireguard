@@ -10,6 +10,8 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 add_library(kerlico-wireguard STATIC
   src/endpoint.cpp
   src/endpoint.hpp
+  src/faketcp.cpp
+  src/faketcp.hpp
   src/udp_io.cpp
   src/udp_io.hpp
   src/wg.cpp
@@ -33,4 +35,5 @@ if(KERLICO_BUILD_TESTS)
   kerlico_add_test(wg_inbound SOURCES tests/inbound.cpp LIBS kerlico-wireguard kerlico-crypto)
   kerlico_add_test(wg_rank1 SOURCES tests/rank1.cpp LIBS kerlico-wireguard kerlico-crypto)
   kerlico_add_test(wg_peer_link SOURCES tests/peer_link.cpp LIBS kerlico-wireguard kerlico-bgp kerlico-crypto)
+  kerlico_add_test(wg_faketcp SOURCES tests/faketcp.cpp LIBS kerlico-wireguard kerlico-crypto)
 endif()
