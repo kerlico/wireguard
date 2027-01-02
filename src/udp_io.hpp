@@ -136,7 +136,7 @@ public:
 
 private:
     static constexpr size_t kMaxPackets = 32;
-    static constexpr size_t kBufCap = 4096;
+    static constexpr size_t kBufCap = 65536;
     int fd{-1};
     size_t count{0};
     size_t used{0};

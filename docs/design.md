@@ -8,6 +8,8 @@
 
 The landing dialer `make_wg_landing` supports Cloudflare WARP `reserved` bytes. WireGuard has no TCP carrier. Roaming updates a peer’s endpoint without keeping separate sticky state per address.
 
+`make_wg_peer_link` exposes the same standard `Noise_IKpsk2` UDP protocol as a `PeerLink` for Kerlico’s BGP overlay (`links.<name>.protocol: "wireguard"` or `"wg"`). Data packets traverse the tunnel verbatim as Type 4 transport datagrams with zero outer TCP encapsulation; the link’s `BgpByteChannel` runs over an internal RFC 3927 link-local TCP connection (`169.254.254.1` ↔ `169.254.254.2`, port `179`) deterministically assigned by comparing static public keys.
+
 ## 2. Interoperability
 
 The wire reference is wireguard-go (`device/noise-{protocol,helpers,types}.go`). `tests/wg.cpp` checks BLAKE2s against RFC 7693 vectors and exercises HMAC, KDF, TAI64N and message round trips. `tests/inbound.cpp` connects this module’s landing to its inbound, including ICMPv4 and revocation. The suite does not pin or run a specific wireguard-go release.
@@ -51,11 +53,12 @@ The inbound and landing share the protocol core. Each maintains its own UDP sock
 | `src/wg.cpp/.hpp` | Noise handshake, KDF, local BLAKE2s implementation (RFC 7693), transport AEAD, replay window and `WgPeerAccount` |
 | `src/inbound.cpp` | `WgInbound`: UDP listener, handshakes, peer table, inner-packet dispatch |
 | `src/landing.cpp` | `make_wg_landing`: the client-side Noise_IKpsk2 dialer |
+| `src/peer_link.cpp/.hpp` | `WgPeerLink`: standard WireGuard UDP `PeerLink` (`dial`/`listen`/`both`), `PeerLinkTxWave` `sendmmsg` batching, and in-band link-local BGP TCP channel (`169.254.254.{1,2}:179`) |
 | `src/udp_io.cpp/.hpp` | `LandingSockets` opens one nonblocking UDP socket per address family under `session_mutex_`. Publication wakes the I/O thread. The tunnel closes both sockets after the I/O and DNS workers have joined and the IP stack has closed its flows. |
 | `src/udp_io.cpp/.hpp` | `UdpReceiver` for both roles and the Linux-only `TxBatch`. Each receive thread owns its buffers. Both roles close the socket if nonblocking setup fails. `IoWakeup` drains notifications between polls and releases its pipe after the reader joins. |
 | `src/endpoint.cpp/.hpp` | Literal and scoped IP parsing, candidate checks, `EndpointSnapshot` reads and publication. Only the inbound reader updates `AtomicEndpoint`. `LandingAtomicEndpoint` serializes concurrent writers. |
 | `src/ip_stack.hpp` | alias of the SDK's `kerlico/ip_stack` (`kerlico::wg::stack`) |
-| `src/module.cpp` | `kerlico::modules::wireguard()`: JSON → inbound / landing |
+| `src/module.cpp` | `kerlico::modules::wireguard()`: JSON → inbound / landing / peer link |
 
 ## 4. Wire format
 
@@ -124,9 +127,9 @@ The inbound keeps the active, pending and previous sessions separate. A still-va
 
 ## 6. Data plane
 
-Each tunnel has a receive loop on a `1 MiB` `CompactThread` stack. UDP socket buffers request `4 MiB`, falling back through `2 MiB`, `1 MiB` and `512 KiB`. `::poll` waits `25 ms` with active `UserSpaceStack` flows and indefinitely (`-1`, no periodic wakeups) when idle. With sessions but no flows, the inbound waits until the earliest session zeroization deadline, clamped to `[1, 60000] ms`. The landing uses a timer interval of `250 ms` by default, including pending handshakes.
+Each tunnel has a receive loop on a `1 MiB` `CompactThread` stack. UDP socket buffers request `16 MiB`, falling back through `8 MiB`, `4 MiB`, `2 MiB`, `1 MiB` and `512 KiB`. `::poll` waits `25 ms` with active `UserSpaceStack` flows and indefinitely (`-1`, no periodic wakeups) when idle. With sessions but no flows, the inbound waits until the earliest session zeroization deadline, clamped to `[1, 60000] ms`. The landing uses a timer interval of `250 ms` by default, including pending handshakes.
 
-Linux drains up to `64` datagrams per wakeup with `recvmmsg(..., MSG_DONTWAIT)` into an `AlignedRawBuf` and coalesces synchronous RX-wave replies into a `TxBatch` (`sendmmsg(32)`). Other platforms drain up to `64` datagrams with `recvfrom` into an MTU-sized `AlignedRawBuf`, looping straight into the next wave when full before calling `::poll`, and send directly via `sendto` using a compact 28-byte `SockAddr` union without per-wave `TxBatch` page overhead. `steady_clock::now()` is hoisted once per RX wave.
+Linux drains up to `64` datagrams per wakeup with `recvmmsg(..., MSG_DONTWAIT)` into an `AlignedRawBuf` and coalesces synchronous RX-wave replies (and `WgPeerLink` `PeerLinkTxWave` bursts) into a `64 KiB` `TxBatch` (`sendmmsg(32)`). Other platforms drain up to `64` datagrams with `recvfrom` into an MTU-sized `AlignedRawBuf`, looping straight into the next wave when full before calling `::poll`, and send directly via `sendto` using a compact 28-byte `SockAddr` union without per-wave `TxBatch` page overhead. `steady_clock::now()` is hoisted once per RX wave.
 
 ```mermaid
 flowchart TB
@@ -174,6 +177,20 @@ The landing takes `address`, `port` and `dns` from the SDK’s `LandingSpec`. It
 | `mtu` | integer | `1420` | — | `576..65472` bytes |
 | `reserved` | number[3] | `[0,0,0]` | — | Cloudflare WARP reserved bytes |
 
+Overlay peer links (`links.<name>` with `protocol: "wireguard"` or `"wg"`) support `mode` (`dial`, `listen`, or `both`), `mtu` (`1280..9000`, default `1360`), and `allowFrom` source CIDR filtering (applied before handshake and decryption; IPv4-mapped IPv6 sources are normalized to IPv4). They reject `via`, `p2p`, `reliability.enabled`, and explicit `streams != 1`. Their `settings` keys are listed below.
+
+| Key | Type | Default | Alias | Meaning |
+|---|---|---|---|---|
+| `privateKeyFile` | string | — | — | Path to `0600` regular file with 32-byte Base64/hex private key (mutually exclusive with `privateKey`) |
+| `privateKey` | string | — | `secretKey` | Inline 32-byte Base64/hex private key |
+| `peerPublicKey` | string | required | `publicKey` | Remote peer static X25519 public key (must differ from local public key) |
+| `pskFile` | string | — | — | Optional path to `0600` regular file with 32-byte Base64/hex preshared key |
+| `presharedKey` | string | — | `psk` | Optional inline 32-byte Base64/hex preshared key |
+| `persistentKeepalive` | integer | `25` (`dial`/`both`), `0` (`listen`) | — | Seconds between keepalives (`0..65535`) |
+| `rekeyAfterSec` | integer | `120` | — | Proactive session rekey interval (`5..3600`) |
+| `rejectAfterSec` | integer | `180` | — | Hard session expiry (`10..7200`, must exceed `rekeyAfterSec`) |
+| `reserved` | number[3] | `[0,0,0]` | — | Optional 3-byte wire header reserved field |
+
 ## 8. Security notes
 
 - A monotonic TAI64N timestamp protects handshake initiations. `tai64n_now()` uses 1-nanosecond resolution and bounds sub-tick increments to `2 ms` ahead of wall time to avoid locking out restarted clients after a burst. Each transport session has an 8,128-packet replay window.
@@ -188,6 +205,7 @@ The landing takes `address`, `port` and `dns` from the SDK’s `LandingSpec`. It
 | `wg_inbound` | inbound ↔ landing: multi-chunk TCP across MTU, domain targets via DNS, UDP datagrams, dial failure → inner TCP RST and ACK, ICMPv4 Echo, roaming and source CIDR checks (empty `allowedIPs` fail-closed and overlapping subnet rejection), unauthorized peer rejection and `remove_user` revocation, IPv6 carrier + dual-stack DNS failover + inner IPv6, proactive rekeying and post-expiry on-demand re-handshake |
 | `wg_rank1` | Per-family socket creation and reuse, poll notification on first publication, descriptor cleanup, wakeup draining and reopening |
 | `wg_rank1` | Counter exhaustion, concurrent replies, peer updates, previous and pending session handling, revocation during receive and concurrent writers on one landing |
+| `wg_peer_link` | Link config validation and `0600` key-file enforcement, `allowFrom` ACL, `dial` ↔ `listen` and `both` ↔ `both` handshakes, `PeerLinkTxWave` packet batching, in-band `BgpByteChannel` round-trip and `reset_session()` recovery, and full `OverlayRouter` BGP establishment surviving hitless WireGuard rekeys |
 
 ## 10. Performance
 

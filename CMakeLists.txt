@@ -15,9 +15,11 @@ add_library(kerlico-wireguard STATIC
   src/wg.cpp
   src/inbound.cpp
   src/landing.cpp
+  src/peer_link.cpp
+  src/peer_link.hpp
   src/module.cpp)
 target_include_directories(kerlico-wireguard PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(kerlico-wireguard PUBLIC kerlico-module kerlico-ipstack PRIVATE kerlico-crypto)
+target_link_libraries(kerlico-wireguard PUBLIC kerlico-module kerlico-ipstack PRIVATE kerlico-crypto kerlico-dns)
 kerlico_add_protocol(NAME wireguard TARGET kerlico-wireguard)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -30,4 +32,5 @@ if(KERLICO_BUILD_TESTS)
   kerlico_add_test(wg SOURCES tests/wg.cpp LIBS kerlico-wireguard kerlico-crypto)
   kerlico_add_test(wg_inbound SOURCES tests/inbound.cpp LIBS kerlico-wireguard kerlico-crypto)
   kerlico_add_test(wg_rank1 SOURCES tests/rank1.cpp LIBS kerlico-wireguard kerlico-crypto)
+  kerlico_add_test(wg_peer_link SOURCES tests/peer_link.cpp LIBS kerlico-wireguard kerlico-bgp kerlico-crypto)
 endif()

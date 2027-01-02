@@ -2,6 +2,7 @@
 // user-space IP stack (`wg` / `wireguard`) and landing. See docs/design.md.
 
 #include "kerlico/module/module.hpp"
+#include "peer_link.hpp"
 #include "wg.hpp"
 
 namespace kerlico::modules {
@@ -79,7 +80,8 @@ LandFn make_landing(const LandingSpec& spec, std::string& error) {
 
 const ProtocolModule& wireguard() {
     static const ProtocolModule module{
-        "wireguard", {"wg", "wireguard"}, make_inbound, make_landing};
+        "wireguard", {"wg", "wireguard"}, make_inbound, make_landing,
+        wg::validate_wg_link_spec, wg::make_wg_peer_link};
     return module;
 }
 

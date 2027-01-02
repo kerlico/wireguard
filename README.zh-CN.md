@@ -2,11 +2,12 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-[Kerlico](https://github.com/kerlico/kerlico) 的 `wg` 和 `wireguard` 都指向同一个模块，支持 UDP 入站和落地拨号。
+[Kerlico](https://github.com/kerlico/kerlico) 的 `wg` 和 `wireguard` 都指向同一个模块，支持 UDP 入站、落地拨号和 BGP 组网对等链路（`PeerLink`）。
 
 - `Noise_IKpsk2` 使用模块内实现的 BLAKE2s（RFC 7693）和 TAI64N 握手时间戳，每个传输会话都有独立的防重放窗口。
 - 模块与 OpenVPN 共用 SDK 的用户态 IPv4/IPv6 协议栈。协议栈把 TCP 和 UDP 流交给 `kerlico-outbound`，在本地应答 ICMP Echo。每个对端的 `allowedIPs` 限制隧道内的源地址。空列表拒绝所有内层报文。
 - 落地拨号支持 Cloudflare WARP 的 `reserved` 字节。
+- 组网 `links` 直接以标准类型 4 传输数据报承载 L3 IPv4/IPv6 报文（支持 `dial`、`listen` 与 `both` 模式），并在同一隧道内通过链路本地 TCP（`169.254.254.{1,2}:179`）承载带内 BGP 通道，常规 WireGuard 换钥不中断 BGP 会话。
 
 ## 构建与测试
 
